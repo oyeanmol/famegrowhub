@@ -4,7 +4,7 @@ require_once __DIR__ . '/includes/functions.php';
 $formNotice = '';
 $formNoticeType = 'danger';
 
-if ($_SERVER['REQUEST_METHOD'] === 'POST') {
+if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['LoginForm'])) {
     $csrf = $_POST['_csrf'] ?? '';
     $username = trim($_POST['LoginForm']['username'] ?? '');
     $password = $_POST['LoginForm']['password'] ?? '';

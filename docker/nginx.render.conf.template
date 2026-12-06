@@ -76,6 +76,10 @@ server {
         rewrite ^ /check-auth.php last;
     }
 
+    location = /change-currency {
+        rewrite ^ /change-currency.php last;
+    }
+
     server_tokens off;
     client_max_body_size 5m;
 

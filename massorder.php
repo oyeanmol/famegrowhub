@@ -40,7 +40,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 $errors[] = 'Line ' . ($idx + 1) . ': quantity ' . $qty . ' out of range (' . $svc['min_order'] . '-' . $svc['max_order'] . ')';
                 continue;
             }
-            $chg = round(((float) $svc['rate'] / 1000.0) * $qty, 4);
+            $chg = calculate_service_charge($svc, $qty, 1);
             $totalCharge += $chg;
             $parsed[] = ['sid' => $sid, 'name' => $svc['name'], 'link' => $lnk, 'qty' => $qty, 'charge' => $chg];
         }

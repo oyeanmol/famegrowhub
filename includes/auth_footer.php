@@ -47,12 +47,13 @@ $activeCurrency = get_selected_currency();
        var link = ev.target.closest('a[data-rate-key]');
        if (link) {
          ev.preventDefault();
+         ev.stopImmediatePropagation();
          var key = link.getAttribute('data-rate-key');
          var url = new URL(window.location.href);
          url.searchParams.set('currency', key);
          window.location.href = url.toString();
        }
-     });
+     }, true);
      (function () {
        var toggle = document.getElementById('fgh-sidebar-toggle');
        var backdrop = document.getElementById('fgh-backdrop');

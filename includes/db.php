@@ -121,6 +121,201 @@ function get_db(): PDO
     }
 
     seed_catalogue_if_empty($pdo, $dbDir);
+    ensure_fgh_payment_and_user_schema($pdo);
 
     return $pdo;
+}
+
+/**
+ * Ensure payment intent, pending order, and nullable-email user schema exist non-destructively.
+ */
+function ensure_fgh_payment_and_user_schema(PDO $pdo): void
+{
+    static $done = false;
+    if ($done) {
+        return;
+    }
+    $done = true;
+
+    $pdo->exec(
+        'CREATE TABLE IF NOT EXISTS upi_payment_intents (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            tx_ref TEXT NOT NULL UNIQUE,
+            user_id INTEGER NOT NULL,
+            amount_inr REAL NOT NULL,
+            amount_usd REAL NOT NULL,
+            currency TEXT NOT NULL DEFAULT \'INR\',
+            upi_app TEXT NOT NULL DEFAULT \'generic\',
+            upi_id TEXT NOT NULL,
+            payee_name TEXT NOT NULL,
+            pending_order_ref TEXT DEFAULT NULL,
+            provider_ref TEXT DEFAULT NULL,
+            status TEXT NOT NULL DEFAULT \'pending\',
+            created_at TEXT NOT NULL DEFAULT (datetime(\'now\')),
+            verified_at TEXT DEFAULT NULL,
+            wallet_tx_id INTEGER DEFAULT NULL,
+            FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+        )'
+    );
+
+    $pdo->exec(
+        'CREATE TABLE IF NOT EXISTS pending_orders (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            pending_ref TEXT NOT NULL UNIQUE,
+            user_id INTEGER NOT NULL,
+            service_id INTEGER NOT NULL,
+            link TEXT NOT NULL,
+            quantity INTEGER NOT NULL,
+            runs INTEGER DEFAULT NULL,
+            interval_minutes INTEGER DEFAULT NULL,
+            comments TEXT DEFAULT NULL,
+            usernames TEXT DEFAULT NULL,
+            answer_number INTEGER DEFAULT NULL,
+            expected_charge_usd REAL NOT NULL,
+            shortfall_usd REAL NOT NULL,
+            shortfall_inr REAL NOT NULL,
+            status TEXT NOT NULL DEFAULT \'pending\',
+            order_id INTEGER DEFAULT NULL,
+            created_at TEXT NOT NULL DEFAULT (datetime(\'now\')),
+            completed_at TEXT DEFAULT NULL,
+            FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
+            FOREIGN KEY (service_id) REFERENCES services(id)
+        )'
+    );
+
+    $cols = $pdo->query('PRAGMA table_info(users)')->fetchAll();
+    $emailNotNull = false;
+    foreach ($cols as $col) {
+        if (($col['name'] ?? '') === 'email' && (int) ($col['notnull'] ?? 0) === 1) {
+            $emailNotNull = true;
+            break;
+        }
+    }
+    if ($emailNotNull) {
+        $pdo->exec('PRAGMA foreign_keys = OFF');
+        $pdo->exec('BEGIN IMMEDIATE');
+        try {
+            $pdo->exec(
+                'CREATE TABLE users_new (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    username TEXT NOT NULL UNIQUE COLLATE NOCASE,
+                    email TEXT UNIQUE COLLATE NOCASE,
+                    whatsapp TEXT NOT NULL DEFAULT \'\',
+                    password_hash TEXT NOT NULL,
+                    balance REAL NOT NULL DEFAULT 0.00,
+                    api_key TEXT NOT NULL UNIQUE,
+                    created_at TEXT NOT NULL DEFAULT (datetime(\'now\')),
+                    language TEXT NOT NULL DEFAULT \'en\',
+                    timezone TEXT NOT NULL DEFAULT \'UTC\',
+                    twofa_secret TEXT DEFAULT NULL,
+                    twofa_enabled INTEGER NOT NULL DEFAULT 0,
+                    status TEXT NOT NULL DEFAULT \'active\',
+                    api_enabled INTEGER NOT NULL DEFAULT 1,
+                    affiliate_enabled INTEGER NOT NULL DEFAULT 1,
+                    last_activity_at TEXT DEFAULT NULL
+                )'
+            );
+            $pdo->exec(
+                'INSERT INTO users_new (id, username, email, whatsapp, password_hash, balance, api_key, created_at, language, timezone, twofa_secret, twofa_enabled, status, api_enabled, affiliate_enabled, last_activity_at)
+                 SELECT id, username, NULLIF(TRIM(email), \'\'), whatsapp, password_hash, balance, api_key, created_at, language, timezone, twofa_secret, twofa_enabled, status, api_enabled, affiliate_enabled, last_activity_at FROM users'
+            );
+            $pdo->exec('DROP TABLE users');
+            $pdo->exec('ALTER TABLE users_new RENAME TO users');
+            $pdo->exec('COMMIT');
+        } catch (Throwable $e) {
+            try { $pdo->exec('ROLLBACK'); } catch (Throwable $_) {}
+            $pdo->exec('PRAGMA foreign_keys = ON');
+            error_log('FGH users nullable-email migration error: ' . $e->getMessage());
+            throw $e;
+        }
+        $pdo->exec('PRAGMA foreign_keys = ON');
+    }
+}
+
+/**
+ * Atomically and idempotently verify a UPI payment intent and credit the user wallet.
+ * Only intended for verified server-side webhook / admin reconciliation, never browser callbacks.
+ */
+function verify_and_credit_upi_intent(PDO $pdo, string $txRef, string $providerRef, float $verifiedAmountInr, string $merchantUpiId): array
+{
+    $txRef = trim($txRef);
+    $providerRef = trim($providerRef);
+    if ($txRef === '' || $providerRef === '') {
+        return [false, 'Missing transaction or provider reference.'];
+    }
+
+    $pdo->exec('BEGIN IMMEDIATE');
+    try {
+        $stmt = $pdo->prepare('SELECT * FROM upi_payment_intents WHERE tx_ref = :ref LIMIT 1');
+        $stmt->execute([':ref' => $txRef]);
+        $intent = $stmt->fetch();
+        if (!$intent) {
+            $pdo->exec('ROLLBACK');
+            return [false, 'Transaction reference not found.'];
+        }
+        if ($intent['status'] === 'verified' || $intent['wallet_tx_id'] !== null) {
+            $pdo->exec('ROLLBACK');
+            return [false, 'Payment already verified and credited.'];
+        }
+        if ($intent['status'] === 'failed') {
+            $pdo->exec('ROLLBACK');
+            return [false, 'Failed payment cannot be credited.'];
+        }
+        if (strcasecmp((string) $intent['upi_id'], trim($merchantUpiId)) !== 0) {
+            $pdo->exec('ROLLBACK');
+            return [false, 'Merchant UPI ID mismatch.'];
+        }
+        if (abs((float) $intent['amount_inr'] - $verifiedAmountInr) > 0.01) {
+            $pdo->exec('ROLLBACK');
+            return [false, 'Verified amount does not match requested amount.'];
+        }
+
+        $creditUsd = round((float) $intent['amount_usd'], 4);
+        $pdo->prepare('UPDATE users SET balance = ROUND(balance + :amt, 4) WHERE id = :uid')
+            ->execute([':amt' => $creditUsd, ':uid' => (int) $intent['user_id']]);
+
+        $pdo->prepare(
+            "INSERT INTO transactions (user_id, type, method, reference_id, amount, description, status)
+             VALUES (:uid, 'deposit', 'UPI', :ref, :amt, :dsc, 'Completed')"
+        )->execute([
+            ':uid' => (int) $intent['user_id'],
+            ':ref' => $txRef,
+            ':amt' => $creditUsd,
+            ':dsc' => 'Verified UPI deposit ₹' . number_format((float) $intent['amount_inr'], 2, '.', '') . ' (Ref: ' . $providerRef . ')',
+        ]);
+        $walletTxId = (int) $pdo->lastInsertId();
+
+        $pdo->prepare(
+            "UPDATE upi_payment_intents
+             SET status = 'verified', provider_ref = :pref, verified_at = datetime('now'), wallet_tx_id = :wtx
+             WHERE id = :id"
+        )->execute([
+            ':pref' => $providerRef,
+            ':wtx' => $walletTxId,
+            ':id' => (int) $intent['id'],
+        ]);
+
+        $pdo->exec('COMMIT');
+        return [true, 'Wallet credited successfully.'];
+    } catch (Throwable $e) {
+        try { $pdo->exec('ROLLBACK'); } catch (Throwable $_) {}
+        error_log('verify_and_credit_upi_intent error: ' . $e->getMessage());
+        return [false, 'Unable to verify payment right now.'];
+    }
+}
+
+/**
+ * Calculate authoritative USD order charge from a service record.
+ * Package/fixed-price services (min_order=1 & max_order=1 or type=Package) are priced per 1 unit;
+ * standard services are priced per 1000 units.
+ */
+function calculate_service_charge(array $svc, int $quantity, int $runs = 1): float
+{
+    $totalRuns = max(1, $runs);
+    $isPackage = ((int) ($svc['min_order'] ?? 0) === 1 && (int) ($svc['max_order'] ?? 0) === 1)
+        || stripos((string) ($svc['type'] ?? ''), 'package') !== false;
+    if ($isPackage) {
+        return round((float) $svc['rate'] * $totalRuns, 4);
+    }
+    return round(((float) $svc['rate'] / 1000.0) * $quantity * $totalRuns, 4);
 }

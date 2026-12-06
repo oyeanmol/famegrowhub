@@ -2,8 +2,15 @@
 require_once __DIR__ . '/includes/functions.php';
 
 $authUser = require_local_auth();
+$activeCurrency = get_selected_currency();
+$currencies = get_supported_currencies();
+$curCfg = $currencies[$activeCurrency] ?? $currencies['USD'];
 $orderNotice = '';
 $orderNoticeType = 'danger';
+if (!empty($_SESSION['order_flash']) && is_array($_SESSION['order_flash'])) {
+    [$orderNoticeType, $orderNotice] = $_SESSION['order_flash'];
+    unset($_SESSION['order_flash']);
+}
 
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['OrderForm'])) {
     $csrf = $_POST['_csrf'] ?? '';
@@ -40,7 +47,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['OrderForm'])) {
                 $orderNotice = 'Quantity must be between ' . $svc['min_order'] . ' and ' . $svc['max_order'] . '.';
             } else {
                 $totalRuns = ($runs !== null && $runs > 1) ? $runs : 1;
-                $charge = round(((float) $svc['rate'] / 1000.0) * $quantity * $totalRuns, 4);
+                $charge = calculate_service_charge($svc, $quantity, $totalRuns);
 
                 $dupStmt = $pdo->prepare(
                     "SELECT id FROM orders WHERE user_id = :uid AND service_id = :sid AND link = :lnk AND quantity = :qty AND created_at >= datetime('now', '-5 seconds') LIMIT 1"
@@ -58,7 +65,33 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['OrderForm'])) {
                         $balStmt = $pdo->prepare('SELECT balance FROM users WHERE id = :uid LIMIT 1');
                         $balStmt->execute([':uid' => (int) $authUser['id']]);
                         $curBal = (float) $balStmt->fetchColumn();
-                        $orderNotice = 'Insufficient balance ($' . number_format($curBal, 2) . ' available, $' . number_format($charge, 4) . ' required). Please add funds first.';
+                        $shortfallUsd = round(max(0.0, $charge - $curBal), 4);
+                        $inrRate = (float) ($currencies['INR']['rate'] ?? 84.0);
+                        $shortfallInr = max((float) UPI_MIN_AMOUNT, round($shortfallUsd * $inrRate, 2));
+                        $pendingRef = 'PO-' . strtoupper(bin2hex(random_bytes(6)));
+
+                        $poStmt = $pdo->prepare(
+                            'INSERT INTO pending_orders (pending_ref, user_id, service_id, link, quantity, runs, interval_minutes, comments, usernames, answer_number, expected_charge_usd, shortfall_usd, shortfall_inr)
+                             VALUES (:pref, :uid, :sid, :lnk, :qty, :runs, :ivl, :cmt, :usr, :ans, :exp, :sfu, :sfi)'
+                        );
+                        $poStmt->execute([
+                            ':pref' => $pendingRef,
+                            ':uid' => (int) $authUser['id'],
+                            ':sid' => $serviceId,
+                            ':lnk' => $link,
+                            ':qty' => $quantity,
+                            ':runs' => $runs,
+                            ':ivl' => $interval,
+                            ':cmt' => $comments !== '' ? $comments : null,
+                            ':usr' => $usernames !== '' ? $usernames : null,
+                            ':ans' => $answerNum,
+                            ':exp' => $charge,
+                            ':sfu' => $shortfallUsd,
+                            ':sfi' => $shortfallInr,
+                        ]);
+
+                        header('Location: /addfunds?pending_order=' . urlencode($pendingRef));
+                        exit;
                     } else {
                         $pdo->prepare(
                             'INSERT INTO orders (user_id, service_id, link, quantity, runs, interval_minutes, comments, usernames, answer_number, charge, start_count, remains, status)
@@ -93,7 +126,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['OrderForm'])) {
                         $pdo->exec('COMMIT');
                         $authUser = get_user_record((int) $authUser['id']);
                         $orderNoticeType = 'success';
-                        $orderNotice = 'Order #' . $newOrderId . ' placed locally! Charge: $' . number_format($charge, 4) . '.';
+                        $orderNotice = 'Order #' . $newOrderId . ' placed! Charge: ' . format_currency_amount($charge, $activeCurrency) . '.';
                     }
                 } catch (Throwable $e) {
                     try { $pdo->exec('ROLLBACK'); } catch (Throwable $_) {}
@@ -104,6 +137,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['OrderForm'])) {
             }
         }
     }
+    $_SESSION['order_flash'] = [$orderNoticeType, $orderNotice];
+    header('Location: /new-order');
+    exit;
 }
 
 $pageTitle = 'New order';
@@ -116,6 +152,65 @@ $extraFooterScripts = <<<'SITEORDER_SCRIPTS'
      window.modules.select = [];   </script>
 <script type="text/javascript">
      window.modules.alerts = {"alerts":[]};   </script>
+SITEORDER_SCRIPTS;
+$fghOrderCurrencyJson = json_encode([
+    'code' => $activeCurrency,
+    'symbol' => $curCfg['symbol'],
+    'rate' => (float) $curCfg['rate'],
+], JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
+$extraFooterScripts .= "\n<script type=\"text/javascript\">\n(function() {\n  var fghCur = " . $fghOrderCurrencyJson . ";\n" . <<<'SITEORDER_SCRIPTS2'
+  window.fghActiveCurrency = fghCur;
+  if (window.modules && window.modules.siteOrder) {
+    var so = window.modules.siteOrder;
+    so.currency = {
+      template: fghCur.symbol + '{{value}}',
+      original_template: '${{value}}',
+      converted: fghCur.code !== 'USD'
+    };
+    if (so.services && fghCur.code !== 'USD') {
+      Object.keys(so.services).forEach(function(id) {
+        var s = so.services[id];
+        var base = parseFloat(s.orig_price);
+        if (!Number.isFinite(base)) return;
+        var conv = base * fghCur.rate;
+        var convFixed = conv.toFixed(4);
+        var fmtVal = conv >= 1 ? conv.toFixed(2) : conv.toFixed(4).replace(/0+$/, '').replace(/\.$/, '');
+        var isPkg = (Number(s.type) === 10 || Number(s.type) === 14 || Number(s.type) === 16) || (Number(s.min) === 1 && Number(s.max) === 1);
+        var rateText = fghCur.symbol + fmtVal + (isPkg ? ' per 1' : ' per 1000');
+        s.price = convFixed;
+        if (s.name_template) {
+          s.name_template.rate_formatted = rateText;
+          s.name = (s.name_template.service_name || '') + ' - ' + rateText;
+        }
+      });
+    }
+  }
+  if (fghCur.code !== 'USD' && window.modules && window.modules.siteOrder && window.modules.siteOrder.services) {
+    var svcSel = document.getElementById('orderform-service');
+    if (svcSel) {
+      for (var i = 0; i < svcSel.options.length; i++) {
+        var opt = svcSel.options[i];
+        var svc = window.modules.siteOrder.services[opt.value];
+        if (svc && svc.name_template) {
+          opt.setAttribute('data-rate_formatted', svc.name_template.rate_formatted);
+          opt.textContent = svc.name;
+        }
+      }
+    }
+  }
+  document.addEventListener('DOMContentLoaded', function() {
+    var orderForm = document.getElementById('order-form');
+    if (orderForm) {
+      orderForm.addEventListener('submit', function() {
+        var btn = orderForm.querySelector('button[type="submit"]');
+        if (btn && !btn.disabled) {
+          setTimeout(function() { btn.disabled = true; }, 0);
+        }
+      });
+    }
+  });
+})();
+</script>
 <script type="text/javascript">
 (function() {
   var params = new URLSearchParams(window.location.search);
@@ -308,7 +403,7 @@ $extraFooterScripts = <<<'SITEORDER_SCRIPTS'
   }
 })();
 </script>
-SITEORDER_SCRIPTS;
+SITEORDER_SCRIPTS2;
 
 require __DIR__ . '/includes/auth_header.php';
 ?>
@@ -470,7 +565,7 @@ require __DIR__ . '/includes/auth_header.php';
       <div class="component_form_group component_card component_radio_button component_platforms">
         <div class="card ">
           <?php if (!empty($orderNotice)): ?><div class="alert alert-<?php echo e($orderNoticeType); ?> mb-3" role="alert"><?php echo e($orderNotice); ?></div><?php endif; ?>
-<form action="/" method="post" id="order-form">
+<form action="/new-order" method="post" id="order-form">
         <div class="alert alert-dismissible mb-3 js-order-alert alert-success  hidden" role="alert" style="display: none;">
             <button type="button" class="close" data-hide="alert" aria-label="Close">
                 <span aria-hidden="true">×</span>

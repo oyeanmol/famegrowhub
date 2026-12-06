@@ -104,16 +104,24 @@ function register_local_user(string $username, string $email, string $whatsapp, 
 {
     $username = trim($username);
     $email = strtolower(trim($email));
-    $whatsapp = trim($whatsapp);
+    $dbEmail = $email !== '' ? $email : null;
+    $mobileRaw = trim($whatsapp);
+    $mobileNorm = preg_replace('/\D+/', '', $mobileRaw);
+    $storeMobile = $mobileNorm !== '' ? $mobileNorm : $mobileRaw;
 
     try {
         $pdo = get_db();
         $pdo->exec('BEGIN IMMEDIATE');
-        $stmt = $pdo->prepare('SELECT id FROM users WHERE username = :u OR email = :e LIMIT 1');
-        $stmt->execute([':u' => $username, ':e' => $email]);
+        if ($dbEmail !== null) {
+            $stmt = $pdo->prepare('SELECT id FROM users WHERE username = :u OR email = :e OR (whatsapp != \'\' AND whatsapp = :w) LIMIT 1');
+            $stmt->execute([':u' => $username, ':e' => $dbEmail, ':w' => $storeMobile]);
+        } else {
+            $stmt = $pdo->prepare('SELECT id FROM users WHERE username = :u OR (whatsapp != \'\' AND whatsapp = :w) LIMIT 1');
+            $stmt->execute([':u' => $username, ':w' => $storeMobile]);
+        }
         if ($stmt->fetch()) {
             $pdo->exec('ROLLBACK');
-            return [false, 'An account with this username or email already exists.'];
+            return [false, 'An account with this username, mobile number, or email already exists.'];
         }
 
         $apiKey = bin2hex(random_bytes(32));
@@ -123,8 +131,8 @@ function register_local_user(string $username, string $email, string $whatsapp, 
         );
         $ins->execute([
             ':u' => $username,
-            ':e' => $email,
-            ':w' => $whatsapp,
+            ':e' => $dbEmail,
+            ':w' => $storeMobile,
             ':p' => password_hash($password, PASSWORD_DEFAULT),
             ':k' => $apiKey,
         ]);
@@ -139,7 +147,7 @@ function register_local_user(string $username, string $email, string $whatsapp, 
         }
         error_log('FGH signup error: ' . $e->getMessage());
         if (str_contains($e->getMessage(), 'UNIQUE')) {
-            return [false, 'An account with this username or email already exists.'];
+            return [false, 'An account with this username, mobile number, or email already exists.'];
         }
         return [false, 'Unable to create account right now. Please try again.'];
     }
@@ -224,7 +232,7 @@ function authenticate_local_user(string $username, string $password): array
 
     try {
         $pdo = get_db();
-        $stmt = $pdo->prepare('SELECT * FROM users WHERE username = :u OR email = :u LIMIT 1');
+        $stmt = $pdo->prepare('SELECT * FROM users WHERE username = :u OR (email IS NOT NULL AND email = :u) LIMIT 1');
         $stmt->execute([':u' => $username]);
         $user = $stmt->fetch();
     } catch (Throwable $e) {
@@ -380,6 +388,7 @@ function get_supported_currencies(): array
         'USD' => ['symbol' => '$', 'rate' => 1.0],
         'BDT' => ['symbol' => '৳', 'rate' => 120.0],
         'EUR' => ['symbol' => '€', 'rate' => 0.92],
+        'GBP' => ['symbol' => '£', 'rate' => 0.79],
         'INR' => ['symbol' => '₹', 'rate' => 84.0],
         'PKR' => ['symbol' => 'Rs', 'rate' => 278.0],
     ];

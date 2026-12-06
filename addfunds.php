@@ -2,81 +2,264 @@
 require_once __DIR__ . '/includes/functions.php';
 
 $authUser = require_local_auth();
-$fundsNotice = '';
-$fundsNoticeType = 'danger';
 $pdo = get_db();
+$activeCurrency = get_selected_currency();
+$currencies = get_supported_currencies();
+$inrRate = (float) ($currencies['INR']['rate'] ?? 84.0);
 
 /**
- * Validate amount and build an RFC-compliant UPI deep link.
+ * Validate INR amount and build an RFC-compliant UPI URI.
  */
-function fgh_build_upi_uri(float $amount): ?string
+function fgh_build_upi_uri(float $amountInr, string $txRef = '', string $scheme = 'upi'): ?string
 {
-    if (!is_finite($amount) || $amount < UPI_MIN_AMOUNT || $amount > UPI_MAX_AMOUNT) {
+    if (!is_finite($amountInr) || $amountInr < UPI_MIN_AMOUNT || $amountInr > UPI_MAX_AMOUNT) {
         return null;
     }
-    $formatted = number_format($amount, 2, '.', '');
-    return 'upi://pay?pa=' . rawurlencode(UPI_ID)
+    $formatted = number_format($amountInr, 2, '.', '');
+    $params = 'pa=' . rawurlencode(UPI_ID)
         . '&pn=' . rawurlencode(UPI_PAYEE_NAME)
+        . ($txRef !== '' ? '&tr=' . rawurlencode($txRef) : '')
+        . '&tn=' . rawurlencode(UPI_NOTE)
         . '&am=' . rawurlencode($formatted)
-        . '&cu=INR'
-        . '&tn=' . rawurlencode(UPI_NOTE);
+        . '&cu=INR';
+
+    switch ($scheme) {
+        case 'gpay':
+            return 'tez://upi/pay?' . $params;
+        case 'phonepe':
+            return 'phonepe://pay?' . $params;
+        case 'paytm':
+            return 'paytmmp://pay?' . $params;
+        default:
+            return 'upi://pay?' . $params;
+    }
 }
 
-$defaultUpiAmount = 500.00;
-$defaultUpiUri = fgh_build_upi_uri($defaultUpiAmount) ?? '#';
+// Handle AJAX UPI payment initiation (server-side intent creation only; NEVER credits wallet)
+if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'initiate_upi') {
+    header('Content-Type: application/json; charset=utf-8');
+    header('Cache-Control: no-store, no-cache, must-revalidate, max-age=0');
 
-if ($_SERVER['REQUEST_METHOD'] === 'POST') {
-    $csrf = $_POST['_csrf'] ?? '';
-    $method = trim((string) ($_POST['AddFoundsForm']['type'] ?? 'Local Manual Payment'));
-    $utr = trim((string) ($_POST['AddFoundsForm']['fields']['transaction_id'] ?? ''));
-    $amount = (float) ($_POST['AddFoundsForm']['amount'] ?? 0);
+    if (!verify_csrf_token($_POST['_csrf'] ?? '')) {
+        http_response_code(400);
+        echo json_encode(['ok' => false, 'error' => 'Invalid security token. Please refresh the page.']);
+        exit;
+    }
 
-    if (!verify_csrf_token($csrf)) {
-        $fundsNotice = 'Invalid security token. Please refresh and try again.';
-    } elseif (!is_finite($amount) || $amount <= 0 || $amount > 100000) {
-        $fundsNotice = 'Please enter a valid deposit amount between $0.01 and $100,000.00.';
+    $amountInr = round((float) ($_POST['amount_inr'] ?? 0), 2);
+    if (!is_finite($amountInr) || $amountInr < UPI_MIN_AMOUNT || $amountInr > UPI_MAX_AMOUNT) {
+        http_response_code(400);
+        echo json_encode([
+            'ok' => false,
+            'error' => 'Please enter a valid amount between ₹' . number_format((float) UPI_MIN_AMOUNT, 0) . ' and ₹' . number_format((float) UPI_MAX_AMOUNT, 0) . '.',
+        ]);
+        exit;
+    }
+
+    $allowedApps = ['generic', 'gpay', 'phonepe', 'paytm', 'other'];
+    $upiApp = strtolower(trim((string) ($_POST['upi_app'] ?? 'generic')));
+    if (!in_array($upiApp, $allowedApps, true)) {
+        $upiApp = 'generic';
+    }
+
+    $pendingRef = trim((string) ($_POST['pending_order_ref'] ?? ''));
+    if ($pendingRef !== '') {
+        $poChk = $pdo->prepare('SELECT pending_ref FROM pending_orders WHERE pending_ref = :pref AND user_id = :uid LIMIT 1');
+        $poChk->execute([':pref' => $pendingRef, ':uid' => (int) $authUser['id']]);
+        if (!$poChk->fetch()) {
+            $pendingRef = '';
+        }
+    }
+
+    $reqTxRef = strtoupper(trim((string) ($_POST['tx_ref'] ?? '')));
+    if ($reqTxRef !== '' && preg_match('/^FGH[A-Z0-9]{10,32}$/', $reqTxRef)) {
+        $txRef = $reqTxRef;
     } else {
-        $pdo->beginTransaction();
-        try {
-            if ($utr !== '') {
-                $dup = $pdo->prepare("SELECT id FROM transactions WHERE reference_id = :ref AND type = 'deposit' LIMIT 1");
-                $dup->execute([':ref' => $utr]);
-                if ($dup->fetch()) {
-                    $pdo->rollBack();
-                    $fundsNotice = 'This UTR / Transaction ID has already been credited.';
-                    goto render_addfunds;
-                }
-            }
-            $pdo->prepare('UPDATE users SET balance = ROUND(balance + :amt, 4) WHERE id = :uid')
-                ->execute([':amt' => $amount, ':uid' => (int) $authUser['id']]);
-            $pdo->prepare(
-                "INSERT INTO transactions (user_id, type, method, reference_id, amount, description, status)
-                 VALUES (:uid, 'deposit', :m, :ref, :amt, :dsc, 'Completed (Local Simulation)')"
-            )->execute([
+        $txRef = 'FGH' . gmdate('YmdHis') . strtoupper(bin2hex(random_bytes(4)));
+    }
+    $amountUsd = round($amountInr / $inrRate, 4);
+
+    try {
+        // Idempotent deduplication: reuse recent pending intent for same user, amount, and pending order
+        if ($pendingRef !== '') {
+            $dupStmt = $pdo->prepare(
+                "SELECT tx_ref FROM upi_payment_intents
+                 WHERE user_id = :uid AND status = 'pending' AND ABS(amount_inr - :inr) < 0.01
+                   AND pending_order_ref = :poref AND created_at >= datetime('now', '-10 minutes')
+                 ORDER BY id DESC LIMIT 1"
+            );
+            $dupStmt->execute([':uid' => (int) $authUser['id'], ':inr' => $amountInr, ':poref' => $pendingRef]);
+        } else {
+            $dupStmt = $pdo->prepare(
+                "SELECT tx_ref FROM upi_payment_intents
+                 WHERE user_id = :uid AND status = 'pending' AND ABS(amount_inr - :inr) < 0.01
+                   AND pending_order_ref IS NULL AND created_at >= datetime('now', '-10 minutes')
+                 ORDER BY id DESC LIMIT 1"
+            );
+            $dupStmt->execute([':uid' => (int) $authUser['id'], ':inr' => $amountInr]);
+        }
+        $existingRef = $dupStmt->fetchColumn();
+        if (is_string($existingRef) && $existingRef !== '') {
+            $txRef = $existingRef;
+            $pdo->prepare('UPDATE upi_payment_intents SET upi_app = :app WHERE tx_ref = :ref AND user_id = :uid')
+                ->execute([':app' => $upiApp, ':ref' => $txRef, ':uid' => (int) $authUser['id']]);
+        } else {
+            $ins = $pdo->prepare(
+                "INSERT OR IGNORE INTO upi_payment_intents (tx_ref, user_id, amount_inr, amount_usd, currency, upi_app, upi_id, payee_name, pending_order_ref, status)
+                 VALUES (:ref, :uid, :inr, :usd, 'INR', :app, :upi, :pn, :poref, 'pending')"
+            );
+            $ins->execute([
+                ':ref' => $txRef,
                 ':uid' => (int) $authUser['id'],
-                ':m' => $method,
-                ':ref' => $utr !== '' ? $utr : ('LOCAL-' . time()),
-                ':amt' => $amount,
-                ':dsc' => 'Local simulated deposit via ' . $method,
+                ':inr' => $amountInr,
+                ':usd' => $amountUsd,
+                ':app' => $upiApp,
+                ':upi' => UPI_ID,
+                ':pn' => UPI_PAYEE_NAME,
+                ':poref' => $pendingRef !== '' ? $pendingRef : null,
             ]);
-            $pdo->commit();
-            $authUser = get_user_record((int) $authUser['id']);
-            $fundsNoticeType = 'success';
-            $fundsNotice = 'Local development deposit of $' . number_format($amount, 2) . ' credited to your local account.';
-        } catch (Throwable $e) {
-            if ($pdo->inTransaction()) {
-                $pdo->rollBack();
+        }
+    } catch (Throwable $e) {
+        error_log('UPI intent creation error: ' . $e->getMessage());
+        http_response_code(500);
+        echo json_encode(['ok' => false, 'error' => 'Unable to initiate payment right now. Please try again.']);
+        exit;
+    }
+
+    $genericUri = fgh_build_upi_uri($amountInr, $txRef, 'generic');
+    $appUri = fgh_build_upi_uri($amountInr, $txRef, $upiApp);
+
+    echo json_encode([
+        'ok' => true,
+        'tx_ref' => $txRef,
+        'amount_inr' => number_format($amountInr, 2, '.', ''),
+        'amount_usd' => number_format($amountUsd, 4, '.', ''),
+        'app' => $upiApp,
+        'uri' => $appUri,
+        'generic_uri' => $genericUri,
+        'message' => 'Your payment has been initiated (Ref: ' . $txRef . '). Wallet credit will be updated after payment verification.',
+    ]);
+    exit;
+}
+
+$fundsNotice = '';
+$fundsNoticeType = 'danger';
+$priceChangeConfirm = false;
+$updatedChargeUsd = null;
+
+$pendingRefParam = trim((string) ($_GET['pending_order'] ?? $_POST['pending_order_ref'] ?? ''));
+$pendingOrder = null;
+$pendingService = null;
+
+if ($pendingRefParam !== '') {
+    $poStmt = $pdo->prepare('SELECT * FROM pending_orders WHERE pending_ref = :pref AND user_id = :uid LIMIT 1');
+    $poStmt->execute([':pref' => $pendingRefParam, ':uid' => (int) $authUser['id']]);
+    $pendingOrder = $poStmt->fetch() ?: null;
+    if ($pendingOrder) {
+        $svcStmt = $pdo->prepare('SELECT * FROM services WHERE id = :id LIMIT 1');
+        $svcStmt->execute([':id' => (int) $pendingOrder['service_id']]);
+        $pendingService = $svcStmt->fetch() ?: null;
+    }
+}
+
+// Handle resuming a pending order once balance is verified & sufficient
+if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'resume_pending_order') {
+    if (!verify_csrf_token($_POST['_csrf'] ?? '')) {
+        $fundsNotice = 'Invalid security token. Please refresh and try again.';
+    } elseif (!$pendingOrder || $pendingOrder['status'] !== 'pending') {
+        $fundsNotice = 'Pending order not found or already completed.';
+    } elseif (!$pendingService) {
+        $fundsNotice = 'The selected service is no longer available.';
+    } else {
+        $runs = $pendingOrder['runs'] !== null ? (int) $pendingOrder['runs'] : null;
+        $totalRuns = ($runs !== null && $runs > 1) ? $runs : 1;
+        $recalcCharge = calculate_service_charge($pendingService, (int) $pendingOrder['quantity'], $totalRuns);
+        $priceChanged = abs($recalcCharge - (float) $pendingOrder['expected_charge_usd']) > 0.0001;
+
+        if ($priceChanged && ($_POST['confirm_price_change'] ?? '') !== '1') {
+            $priceChangeConfirm = true;
+            $updatedChargeUsd = $recalcCharge;
+            $fundsNoticeType = 'warning';
+            $fundsNotice = 'Service price has updated to ' . format_currency_amount($recalcCharge, $activeCurrency) . '. Please confirm to place the order.';
+        } else {
+            $pdo->exec('BEGIN IMMEDIATE');
+            try {
+                $poLock = $pdo->prepare('SELECT status FROM pending_orders WHERE id = :id AND user_id = :uid LIMIT 1');
+                $poLock->execute([':id' => (int) $pendingOrder['id'], ':uid' => (int) $authUser['id']]);
+                if ($poLock->fetchColumn() !== 'pending') {
+                    $pdo->exec('ROLLBACK');
+                    $fundsNotice = 'This pending order has already been processed.';
+                } else {
+                    $updBal = $pdo->prepare('UPDATE users SET balance = ROUND(balance - :c, 4) WHERE id = :uid AND balance >= :c');
+                    $updBal->execute([':c' => $recalcCharge, ':uid' => (int) $authUser['id']]);
+                    if ($updBal->rowCount() !== 1) {
+                        $pdo->exec('ROLLBACK');
+                        $fundsNotice = 'Wallet balance is still insufficient for this order. Please complete payment verification first.';
+                    } else {
+                        $pdo->prepare(
+                            'INSERT INTO orders (user_id, service_id, link, quantity, runs, interval_minutes, comments, usernames, answer_number, charge, start_count, remains, status)
+                             VALUES (:uid, :sid, :lnk, :qty, :runs, :ivl, :cmt, :usr, :ans, :chg, 0, :rem, :st)'
+                        )->execute([
+                            ':uid' => (int) $authUser['id'],
+                            ':sid' => (int) $pendingOrder['service_id'],
+                            ':lnk' => $pendingOrder['link'],
+                            ':qty' => (int) $pendingOrder['quantity'],
+                            ':runs' => $runs,
+                            ':ivl' => $pendingOrder['interval_minutes'] !== null ? (int) $pendingOrder['interval_minutes'] : null,
+                            ':cmt' => $pendingOrder['comments'],
+                            ':usr' => $pendingOrder['usernames'],
+                            ':ans' => $pendingOrder['answer_number'] !== null ? (int) $pendingOrder['answer_number'] : null,
+                            ':chg' => $recalcCharge,
+                            ':rem' => (int) $pendingOrder['quantity'],
+                            ':st' => 'Pending',
+                        ]);
+                        $newOrderId = (int) $pdo->lastInsertId();
+                        $pdo->prepare(
+                            'INSERT INTO transactions (user_id, type, method, reference_id, amount, description, status)
+                             VALUES (:uid, :tp, :m, :ref, :amt, :dsc, :st)'
+                        )->execute([
+                            ':uid' => (int) $authUser['id'],
+                            ':tp' => 'order',
+                            ':m' => 'Balance',
+                            ':ref' => 'ORD-' . $newOrderId,
+                            ':amt' => -$recalcCharge,
+                            ':dsc' => 'Order #' . $newOrderId . ' (' . $pendingService['name'] . ')',
+                            ':st' => 'Completed',
+                        ]);
+                        $pdo->prepare("UPDATE pending_orders SET status = 'completed', order_id = :oid, completed_at = datetime('now') WHERE id = :id")
+                            ->execute([':oid' => $newOrderId, ':id' => (int) $pendingOrder['id']]);
+                        $pdo->exec('COMMIT');
+
+                        $_SESSION['order_flash'] = ['success', 'Order #' . $newOrderId . ' placed from pending order! Charge: ' . format_currency_amount($recalcCharge, $activeCurrency) . '.'];
+                        header('Location: /new-order');
+                        exit;
+                    }
+                }
+            } catch (Throwable $e) {
+                try { $pdo->exec('ROLLBACK'); } catch (Throwable $_) {}
+                error_log('resume_pending_order error: ' . $e->getMessage());
+                $fundsNotice = 'Unable to place pending order right now. Please try again.';
             }
-            error_log('addfunds error: ' . $e->getMessage());
-            $fundsNotice = 'Unable to record deposit right now. Please try again.';
         }
     }
 }
 
-render_addfunds:
-$txStmt = $pdo->prepare("SELECT * FROM transactions WHERE user_id = :uid AND type = 'deposit' ORDER BY id DESC LIMIT 50");
+$defaultUpiAmount = 500.00;
+if ($pendingOrder && $pendingOrder['status'] === 'pending') {
+    $defaultUpiAmount = max((float) UPI_MIN_AMOUNT, min((float) UPI_MAX_AMOUNT, (float) $pendingOrder['shortfall_inr']));
+}
+$defaultUpiAmountStr = ($defaultUpiAmount == floor($defaultUpiAmount))
+    ? (string) (int) $defaultUpiAmount
+    : number_format($defaultUpiAmount, 2, '.', '');
+$defaultGenericUri = fgh_build_upi_uri($defaultUpiAmount, '', 'generic') ?? '#';
+
+$txStmt = $pdo->prepare("SELECT * FROM transactions WHERE user_id = :uid AND type = 'deposit' ORDER BY id DESC LIMIT 30");
 $txStmt->execute([':uid' => (int) $authUser['id']]);
 $deposits = $txStmt->fetchAll();
+
+$intStmt = $pdo->prepare('SELECT tx_ref, amount_inr, upi_app, status, created_at FROM upi_payment_intents WHERE user_id = :uid ORDER BY id DESC LIMIT 20');
+$intStmt->execute([':uid' => (int) $authUser['id']]);
+$recentIntents = $intStmt->fetchAll();
 
 $pageTitle = 'Add funds';
 $canonicalUrl = SITE_URL . '/addfunds';
@@ -85,276 +268,413 @@ $activeNav = 'addfunds';
 require __DIR__ . '/includes/auth_header.php';
 ?>
 
-      <!-- Main variables *content* -->
-      <div id="block_121"><div class="block-bg"></div><div class="block-divider-top"><svg width="100%" height="100%" viewBox="0 0 1280 140" preserveAspectRatio="none" xmlns="http://www.w3.org/2000/svg"><g fill="currentColor"><path d="M0 0v100c20 17.3 40 29.51 80 29.51 51.79 0 74.69-48.57 151.75-48.57 73.72 0 91 54.88 191.56 54.88C543.95 135.8 554 14 665.69 14c109.46 0 98.85 87 188.2 87 70.37 0 69.81-33.73 115.6-33.73 55.85 0 62 39.62 115.6 39.62 58.08 0 57.52-46.59 115-46.59 39.8 0 60 22.48 79.89 39.69V0z"></path></g></svg></div><div class="container"><div class="text-block-with-button ">
-    <div class="row">
-        <div class="col-12">
-            <div class="text-block-with-button__description">
-                                    <h3 class="text-center"><span style="font-size: 24px"><span style="text-align: CENTER"><strong style="font-weight: bold">YOU CAN GET🎁</strong></span></span><span style="color: var(--color-id-187)"><span style="font-size: 24px"><span style="text-align: CENTER"><strong style="font-weight: bold">10% FLAT BONUS</strong></span></span></span><span style="font-size: 24px"><span style="text-align: CENTER"><strong style="font-weight: bold"> ON </strong></span></span><span style="color: var(--color-id-162)"><span style="font-size: 24px"><span style="text-align: CENTER"><strong style="font-weight: bold">25k+ INR</strong></span></span></span><span style="font-size: 24px"><span style="text-align: CENTER"><strong style="font-weight: bold"> through MANUAL PAYMENTS</strong></span></span></h3>
-<h3 class="text-center"><span style="font-size: 24px"><span style="text-align: CENTER"><strong style="font-weight: bold">🎁अबसे MANUAL </strong></span></span><span style="color: var(--color-id-162)"><span style="font-size: 24px"><span style="text-align: CENTER"><strong style="font-weight: bold">25 हज़ार INR</strong></span></span></span><span style="font-size: 24px"><span style="text-align: CENTER"><strong style="font-weight: bold"> </strong></span></span><span style="color: var(--color-id-187)"><span style="font-size: 24px"><span style="text-align: CENTER"><strong style="font-weight: bold">10%</strong></span></span></span><span style="font-size: 24px"><span style="text-align: CENTER"><strong style="font-weight: bold"> का </strong></span></span><span style="color: var(--color-id-187)"><span style="font-size: 24px"><span style="text-align: CENTER"><strong style="font-weight: bold">FLAT BONUS </strong></span></span></span><span style="color: var(--color-id-188)"><span style="font-size: 24px"><span style="text-align: CENTER"><strong style="font-weight: bold">ले</strong></span></span></span><span style="color: var(--color-id-187)"><span style="font-size: 24px"><span style="text-align: CENTER"><strong style="font-weight: bold"> </strong></span></span></span><span style="color: var(--color-id-188)"><span style="font-size: 24px"><span style="text-align: CENTER"><strong style="font-weight: bold">सकते हैं इसलिए अभी हमसे </strong></span></span></span><span style="color: var(--color-id-187)"><span style="font-size: 24px"><span style="text-align: CENTER"><strong style="font-weight: bold">WHATSAPP</strong></span></span></span><span style="color: var(--color-id-188)"><span style="font-size: 24px"><span style="text-align: CENTER"><strong style="font-weight: bold"> पर बात करें और </strong></span></span></span><span style="color: var(--color-id-183)"><span style="font-size: 24px"><span style="text-align: CENTER"><strong style="font-weight: bold">MANUAL FUND ADD</strong></span></span></span><span style="color: var(--color-id-188)"><span style="font-size: 24px"><span style="text-align: CENTER"><strong style="font-weight: bold"> कीजिये!</strong></span></span></span></h3>
-                            </div>
+<div id="block_50"><div class="container">
+  <?php if (!empty($fundsNotice)): ?>
+    <div class="alert alert-<?php echo e($fundsNoticeType); ?> mb-3" role="alert"><?php echo e($fundsNotice); ?></div>
+  <?php endif; ?>
+
+  <?php if ($pendingOrder && $pendingOrder['status'] === 'pending' && $pendingService):
+    $currentNeedUsd = calculate_service_charge($pendingService, (int) $pendingOrder['quantity'], ($pendingOrder['runs'] !== null && (int) $pendingOrder['runs'] > 1) ? (int) $pendingOrder['runs'] : 1);
+    $userBalUsd = (float) ($authUser['balance'] ?? 0);
+    $canResume = $userBalUsd >= $currentNeedUsd;
+    $orderTotalInr = round($currentNeedUsd * $inrRate, 2);
+    $balInr = round($userBalUsd * $inrRate, 2);
+    $shortfallInrNow = max(0.0, round(($currentNeedUsd - $userBalUsd) * $inrRate, 2));
+  ?>
+    <div class="fgh-pending-order-card" id="fgh-pending-order-banner">
+      <div class="d-flex flex-wrap justify-content-between align-items-center" style="gap:12px;">
+        <div>
+          <div style="font-size:12px; text-transform:uppercase; letter-spacing:0.6px; color:#FFC928; font-weight:700;">
+            Pending Order (<?php echo e($pendingOrder['pending_ref']); ?>)
+          </div>
+          <div style="font-size:15px; font-weight:700; color:#FFFFFF; margin:4px 0;">
+            <?php echo e($pendingService['name']); ?> &times; <?php echo (int) $pendingOrder['quantity']; ?>
+          </div>
+          <div style="font-size:13px; color:#D9D2EE;">
+            Order Amount: <strong>₹<?php echo number_format($orderTotalInr, 2); ?></strong> &middot;
+            Available Balance: <strong>₹<?php echo number_format($balInr, 2); ?></strong> &middot;
+            Required Top-Up: <strong style="color:#FFC928;">₹<?php echo number_format($shortfallInrNow, 2); ?></strong>
+          </div>
         </div>
+        <?php if ($canResume): ?>
+          <form method="post" action="/addfunds">
+            <input type="hidden" name="_csrf" value="<?php echo e(get_csrf_token()); ?>">
+            <input type="hidden" name="action" value="resume_pending_order">
+            <input type="hidden" name="pending_order_ref" value="<?php echo e($pendingOrder['pending_ref']); ?>">
+            <?php if ($priceChangeConfirm): ?>
+              <input type="hidden" name="confirm_price_change" value="1">
+            <?php endif; ?>
+            <button type="submit" class="btn btn-big-primary" id="fgh-resume-order-btn">
+              <?php echo $priceChangeConfirm ? 'Confirm New Price & Place Order' : 'Resume & Place Pending Order'; ?>
+            </button>
+          </form>
+        <?php endif; ?>
+      </div>
     </div>
-    <div class="row">
-        <div class="col-12">
-            <div class="text-block-with-button__button component_button_link">
-                <div class="">
-                    <a class="btn btn-big-primary" target="_blank" href="https://wa.me/918302405949">
-                                                    <p>WHATSAPP NOW!</p>
-                                            </a>
-                </div>
-            </div>
-        </div>
-    </div>
-</div></div></div><div id="block_50"><div class="block-bg"></div><div class="container">
-<div class="fgh-upi-card" id="fgh-upi-section">
-  <div class="fgh-upi-grid">
-    <div>
-      <h4 style="margin:0 0 6px; font-weight:700; color:#FFFFFF;">
-        <i class="fas fa-bolt" style="color:#FFC928;"></i> Pay Directly via UPI
-      </h4>
-      <p style="font-size:13px; color:#B9B2CC; margin-bottom:14px;">
-        Payee: <strong style="color:#FFFFFF;"><?php echo e(UPI_PAYEE_NAME); ?></strong>
+  <?php endif; ?>
+
+  <div class="fgh-upi-card" id="fgh-upi-section">
+    <div class="mb-3">
+      <h2 style="margin:0 0 6px; font-weight:800; color:#FFFFFF; font-size:24px;">Add Funds</h2>
+      <p style="margin:0; font-size:14px; color:#C4BBE0;">
+        Choose your preferred UPI app to add money to your FameGrowHub wallet.
       </p>
-
-      <div class="form-group mb-3">
-        <label for="fgh-upi-amount" class="control-label">Enter Amount (INR ₹)</label>
-        <input type="number" id="fgh-upi-amount" class="form-control" value="500" min="<?php echo (int) UPI_MIN_AMOUNT; ?>" max="<?php echo (int) UPI_MAX_AMOUNT; ?>" step="0.01" inputmode="decimal" placeholder="Enter amount in ₹">
-        <small id="fgh-upi-error" class="text-danger" style="display:none; margin-top:4px;"></small>
-      </div>
-
-      <label class="control-label" style="font-size:12.5px; color:#B9B2CC;">UPI ID</label>
-      <div class="fgh-upi-id-row">
-        <span class="fgh-upi-id-text" id="fgh-upi-id-val"><?php echo e(UPI_ID); ?></span>
-        <button type="button" id="fgh-upi-copy-btn" class="btn btn-sm btn-actions">
-          <i class="far fa-copy"></i> Copy UPI ID
-        </button>
-      </div>
-
-      <a id="fgh-upi-pay-btn" href="<?php echo e($defaultUpiUri); ?>" class="btn btn-big-primary fgh-upi-pay-btn">
-        <i class="fas fa-mobile-alt"></i> <span id="fgh-upi-btn-label">Pay ₹500 using UPI</span>
-      </a>
-
-      <div id="fgh-upi-app-hint" class="alert alert-info mt-3 mb-0" style="font-size:12.5px; padding:10px 12px;">
-        Complete your payment in your UPI application. Payment confirmation is not automatically available on this website.
-        <span id="fgh-upi-fallback-msg" style="display:none; margin-top:6px; color:#FFC928;">
-          If no UPI app opened automatically, copy the UPI ID above or scan the QR code using any UPI app.
-        </span>
-      </div>
     </div>
 
-    <div class="fgh-upi-qr-box">
-      <img src="<?php echo e(UPI_QR_IMAGE); ?>" alt="FameGrowHub UPI QR Code (<?php echo e(UPI_ID); ?>)">
-      <div style="font-size:13px; font-weight:600; color:#FFFFFF; margin-bottom:4px;">Scan to pay with any UPI app</div>
-      <div style="font-size:12px; color:#B9B2CC;">
-        Static QR: please enter the exact amount manually in your UPI app after scanning.
+    <div class="fgh-upi-grid">
+      <div>
+        <div class="fgh-upi-merchant-box">
+          <div>Paying to: <strong style="color:#FFFFFF;"><?php echo e(UPI_PAYEE_NAME); ?></strong></div>
+          <div class="mt-1">UPI ID: <strong style="color:#FFC928; font-family:monospace;"><?php echo e(UPI_ID); ?></strong></div>
+          <div class="mt-1">Amount: <strong style="color:#FFFFFF;" id="fgh-upi-display-amount">₹<?php echo number_format($defaultUpiAmount, 2); ?></strong></div>
+        </div>
+
+        <div class="form-group mb-3">
+          <label for="fgh-upi-amount" class="control-label">Enter Amount (INR ₹)</label>
+          <input type="number" id="fgh-upi-amount" class="form-control" value="<?php echo e($defaultUpiAmountStr); ?>" min="<?php echo (int) UPI_MIN_AMOUNT; ?>" max="<?php echo (int) UPI_MAX_AMOUNT; ?>" step="0.01" inputmode="decimal" placeholder="Enter amount in ₹">
+          <small id="fgh-upi-error" class="text-danger" style="display:none; margin-top:4px;"></small>
+          <div class="fgh-upi-chips" aria-label="Quick amount options">
+            <button type="button" class="fgh-upi-chip" data-amt="100">₹100</button>
+            <button type="button" class="fgh-upi-chip" data-amt="500">₹500</button>
+            <button type="button" class="fgh-upi-chip" data-amt="1000">₹1,000</button>
+            <button type="button" class="fgh-upi-chip" data-amt="2000">₹2,000</button>
+          </div>
+        </div>
+
+        <label class="control-label" style="font-size:12.5px; color:#B9B2CC;">Merchant UPI ID</label>
+        <div class="fgh-upi-id-row">
+          <span class="fgh-upi-id-text" id="fgh-upi-id-val"><?php echo e(UPI_ID); ?></span>
+          <button type="button" id="fgh-upi-copy-btn" class="btn btn-sm btn-actions">
+            <i class="far fa-copy"></i> Copy UPI ID
+          </button>
+        </div>
+
+        <a href="<?php echo e($defaultGenericUri); ?>" id="fgh-upi-pay-btn" data-upi-app="generic" class="btn btn-big-primary fgh-upi-pay-btn">
+          <span class="fgh-upi-app-logo" style="width:24px;height:24px;" aria-hidden="true">
+            <svg viewBox="0 0 48 48" xmlns="http://www.w3.org/2000/svg"><path fill="#097939" d="M27.4 8L18 40h6.6l9.4-32z"/><path fill="#ED752E" d="M19.8 8L10.4 40H17l9.4-32z"/><path fill="#747474" d="M35.5 24l-5.8-8h-3.4l5.8 8-8.2 8h3.4z"/></svg>
+          </span>
+          <span id="fgh-upi-btn-label">Pay by any UPI app (₹<?php echo e($defaultUpiAmountStr); ?>)</span>
+        </a>
+
+        <div class="fgh-upi-apps-grid" role="group" aria-label="Choose a UPI app">
+          <a href="<?php echo e(fgh_build_upi_uri($defaultUpiAmount, '', 'gpay') ?? '#'); ?>" class="fgh-upi-app-btn" data-upi-app="gpay" id="fgh-upi-btn-gpay">
+            <span class="fgh-upi-app-logo" aria-hidden="true">
+              <svg viewBox="0 0 48 48" xmlns="http://www.w3.org/2000/svg"><path fill="#4285F4" d="M45.12 24.5c0-1.56-.14-3.06-.4-4.5H24v8.51h11.84c-.51 2.75-2.06 5.08-4.39 6.64v5.52h7.11c4.16-3.83 6.56-9.47 6.56-16.17z"/><path fill="#34A853" d="M24 46c5.94 0 10.92-1.97 14.56-5.33l-7.11-5.52c-1.97 1.32-4.49 2.1-7.45 2.1-5.73 0-10.58-3.87-12.31-9.07H4.34v5.7C7.96 41.07 15.4 46 24 46z"/><path fill="#FBBC05" d="M11.69 28.18C11.25 26.86 11 25.45 11 24s.25-2.86.69-4.18v-5.7H4.34C2.85 17.09 2 20.45 2 24c0 3.55.85 6.91 2.34 9.88l7.35-5.7z"/><path fill="#EA4335" d="M24 10.75c3.23 0 6.13 1.11 8.41 3.29l6.31-6.31C34.91 4.18 29.93 2 24 2 15.4 2 7.96 6.93 4.34 14.12l7.35 5.7c1.73-5.2 6.58-9.07 12.31-9.07z"/></svg>
+            </span>
+            <span>Google Pay</span>
+          </a>
+
+          <a href="<?php echo e(fgh_build_upi_uri($defaultUpiAmount, '', 'phonepe') ?? '#'); ?>" class="fgh-upi-app-btn" data-upi-app="phonepe" id="fgh-upi-btn-phonepe">
+            <span class="fgh-upi-app-logo" style="background:#5F259F;" aria-hidden="true">
+              <svg viewBox="0 0 48 48" xmlns="http://www.w3.org/2000/svg"><circle cx="24" cy="24" r="22" fill="#5F259F"/><text x="24" y="31" text-anchor="middle" fill="#FFFFFF" font-family="Arial,sans-serif" font-weight="bold" font-size="22">Pe</text></svg>
+            </span>
+            <span>PhonePe</span>
+          </a>
+
+          <a href="<?php echo e(fgh_build_upi_uri($defaultUpiAmount, '', 'paytm') ?? '#'); ?>" class="fgh-upi-app-btn" data-upi-app="paytm" id="fgh-upi-btn-paytm">
+            <span class="fgh-upi-app-logo" aria-hidden="true">
+              <svg viewBox="0 0 48 48" xmlns="http://www.w3.org/2000/svg"><text x="24" y="29" text-anchor="middle" fill="#002970" font-family="Arial,sans-serif" font-weight="900" font-size="13">Pay</text><text x="24" y="40" text-anchor="middle" fill="#00BAF2" font-family="Arial,sans-serif" font-weight="900" font-size="12">tm</text></svg>
+            </span>
+            <span>Paytm</span>
+          </a>
+
+          <a href="<?php echo e($defaultGenericUri); ?>" class="fgh-upi-app-btn" data-upi-app="other" id="fgh-upi-btn-other">
+            <span class="fgh-upi-app-logo" style="background:#2A1E4D;" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none" stroke="#FFC928" stroke-width="2" xmlns="http://www.w3.org/2000/svg"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><path d="M14 14h3v3h-3zM18 18h3v3h-3zM14 20h2"/></svg>
+            </span>
+            <span>Other UPI apps</span>
+          </a>
+        </div>
+
+        <div id="fgh-upi-status-box" class="alert alert-info mt-3 mb-0" style="font-size:13px; padding:11px 14px;">
+          <strong>Status: Ready to pay.</strong> Choose a UPI app or scan the QR code. Your wallet will be updated after payment verification.
+          <div id="fgh-upi-fallback-msg" style="display:none; margin-top:6px; color:#FFC928;">
+            Unable to open this payment app? Try Pay by any UPI app or scan the QR code.
+          </div>
+        </div>
+      </div>
+
+      <div class="fgh-upi-qr-box">
+        <img src="<?php echo e(UPI_QR_IMAGE); ?>" alt="Mirza Mirza UPI QR Code (<?php echo e(UPI_ID); ?>)">
+        <div style="font-size:13.5px; font-weight:700; color:#FFFFFF; margin-bottom:4px;">Scan to pay with any UPI app</div>
+        <div style="font-size:12.5px; color:#D9D2EE; margin-bottom:6px;">
+          <?php echo e(UPI_PAYEE_NAME); ?> &middot; <span style="color:#FFC928; font-family:monospace;"><?php echo e(UPI_ID); ?></span>
+        </div>
+        <div style="font-size:12px; color:#B9B2CC;">
+          Static QR: please enter the exact amount manually in your UPI app after scanning.
+        </div>
       </div>
     </div>
   </div>
-</div>
-<div class="add-funds__form">
-    <div class="row">
-        <div class="col-lg-12">
-            <div class="component_card">
-                <div class="card">
-                    <?php if (!empty($fundsNotice)): ?><div class="alert alert-<?php echo e($fundsNoticeType); ?> mb-3" role="alert"><?php echo e($fundsNotice); ?></div><?php endif; ?>
-<form method="post" action="" class="component_form_group">
-                        <div class="">
-                                                                                    <div class="form-group">
-                                <label for="method" class="control-label">Method</label>
-                                <select class="form-control" id="method" name="AddFoundsForm[type]">
-                                                                            <option value="158006">Bharatpe (Minimum 10rs)</option>
-                                                                            <option value="66352">Scan and Pay (PHONEPE ONLY) (Min 10rs)</option>
-                                                                            <option value="127271">💲USDT Crypto Payments [Minimum 10 usdt] (TRC20 and BEP20)</option>
-                                                                    </select>
-                            </div><div class="form-group fields" id="order_transaction_id">
-    <label class="control-label" for="field-transaction_id">UTR ID</label>
-    <input class="form-control" name="AddFoundsForm[fields][transaction_id]" value="" type="text" id="field-transaction_id">
-</div>
+</div></div>
 
-                            <div class="form-group">
-                                <div id="amount-fields">
-                                    <div>
-                                        <label for="amount" class="control-label"><span id="amount_label">Amount</span> <span id="amount_label_currency" class="hidden"></span></label>
-                                        <input type="text" inputmode="decimal" class="form-control" name="AddFoundsForm[amount]" id="amount" step="0.01">
-                                    </div>
-                                </div>
-                            </div><div class="form-group instruction" id="instruction_instruction">
-    <label class="control-label">Instruction</label>
-    <div class="panel-body border-solid border-rounded text-center"><p><img src="assets/images/m77i77ow8ubhdf9u.png" class="img-responsive" style="display: inline-block; width: 546px; max-width: 100%;"><br></p></div>
-</div>
-                                                    </div>
-                        <input type="hidden" name="_csrf" value="<?php echo e(get_csrf_token()); ?>">
-                        <div class="component_button_submit">
-                            <div class="">
-                                <button type="submit" class="btn btn-block btn-big-primary">Check</button>
-                            </div>
-                        </div>
-                    </form>
-                </div>
-            </div>
+<div id="block_46"><div class="container"><div class="add-funds__list">
+  <?php if (!empty($recentIntents)): ?>
+    <div class="row mb-4">
+      <div class="col-lg-12">
+        <div class="table-bg component_table">
+          <div class="table-wr table-responsive">
+            <table class="table">
+              <thead>
+                <tr>
+                  <th>Payment Ref</th>
+                  <th>Date</th>
+                  <th>App</th>
+                  <th>Amount (INR)</th>
+                  <th>Status</th>
+                </tr>
+              </thead>
+              <tbody>
+                <?php foreach ($recentIntents as $pi): ?>
+                  <tr>
+                    <td><code><?php echo e($pi['tx_ref']); ?></code></td>
+                    <td><?php echo e($pi['created_at']); ?></td>
+                    <td><?php echo e(strtoupper($pi['upi_app'])); ?></td>
+                    <td>₹<?php echo number_format((float) $pi['amount_inr'], 2); ?></td>
+                    <td><?php echo e(ucfirst($pi['status'])); ?></td>
+                  </tr>
+                <?php endforeach; ?>
+              </tbody>
+            </table>
+          </div>
         </div>
+      </div>
     </div>
-</div></div></div><div id="block_125"><div class="block-bg"></div><div class="container"><div class="text-block-with-button ">
-    <div class="row">
-        <div class="col-12">
-            <div class="text-block-with-button__description">
-                                    <p class="text-center"><span style="font-size: 20px"><strong style="font-weight: bold">👇अगर आपको</strong></span><span style="color: var(--color-id-162)"><span style="font-size: 20px"><strong style="font-weight: bold"> FUND ADD</strong></span></span><span style="font-size: 20px"><strong style="font-weight: bold"> करना नही आ रहा है तो ये विडियो देखें👇</strong></span></p>
-                            </div>
+  <?php endif; ?>
+
+  <div class="row mb-3">
+    <div class="col-lg-12">
+      <div class="table-bg component_table">
+        <div class="table-wr table-responsive">
+          <table class="table">
+            <thead>
+              <tr>
+                <th>ID</th>
+                <th>Date</th>
+                <th>Method</th>
+                <th>Reference</th>
+                <th>Amount</th>
+                <th>Status</th>
+              </tr>
+            </thead>
+            <tbody>
+              <?php if (empty($deposits)): ?>
+                <tr><td colspan="6" class="text-center">No verified deposits yet.</td></tr>
+              <?php else: ?>
+                <?php foreach ($deposits as $tx): ?>
+                  <tr>
+                    <td><?php echo (int) $tx['id']; ?></td>
+                    <td><?php echo e($tx['created_at']); ?></td>
+                    <td><?php echo e($tx['method']); ?></td>
+                    <td><code><?php echo e((string) ($tx['reference_id'] ?? '')); ?></code></td>
+                    <td><?php echo e(format_currency_amount((float) $tx['amount'], $activeCurrency)); ?></td>
+                    <td><?php echo e($tx['status']); ?></td>
+                  </tr>
+                <?php endforeach; ?>
+              <?php endif; ?>
+            </tbody>
+          </table>
         </div>
+      </div>
     </div>
-    <div class="row">
-        <div class="col-12">
-            <div class="text-block-with-button__button component_button_link">
-                <div class="">
-                    <a class="btn btn-big-primary" target="_blank" href="https://www.youtube.com/watch?v=9eo-aKX_HUs">
-                                                    <p>WATCH VIDEO</p>
-                                            </a>
-                </div>
-            </div>
-        </div>
-    </div>
-</div></div></div><div id="block_328"><div class="block-bg"></div><div class="block-divider-top"><svg width="100%" height="100%" viewBox="0 0 1280 140" preserveAspectRatio="none" xmlns="http://www.w3.org/2000/svg"><g fill="currentColor"><path d="M504.854,80.066c7.812,0,14.893,0.318,21.41,0.879 c-25.925,22.475-56.093,40.852-102.946,40.852c-20.779,0-37.996-2.349-52.898-6.07C413.517,107.295,434.056,80.066,504.854,80.066z M775.938,51.947c19.145,18.596,39.097,35.051,77.956,35.051c46.907,0,62.299-14.986,80.912-24.98 c-21.357-15.783-46.804-28.348-85.489-28.348C816.829,33.671,794.233,41.411,775.938,51.947z" fill-opacity=".3"></path><path d="M1200.112,46.292c39.804,0,59.986,22.479,79.888,39.69v16.805 c-19.903-10.835-40.084-21.777-79.888-21.777c-72.014,0-78.715,43.559-147.964,43.559c-56.84,0-81.247-35.876-117.342-62.552 c9.309-4.998,19.423-8.749,34.69-8.749c55.846,0,61.99,39.617,115.602,39.617C1143.177,92.887,1142.618,46.292,1200.112,46.292z M80.011,115.488c-40.006,0-60.008-12.206-80.011-29.506v16.806c20.003,10.891,40.005,21.782,80.011,21.782 c80.004,0,78.597-30.407,137.669-30.407c55.971,0,62.526,24.026,126.337,24.026c9.858,0,18.509-0.916,26.404-2.461 c-57.186-14.278-80.177-48.808-138.66-48.808C154.698,66.919,131.801,115.488,80.011,115.488z M526.265,80.945 c56.848,4.902,70.056,28.726,137.193,28.726c54.001,0,73.43-35.237,112.48-57.724C751.06,27.782,727.548,0,665.691,0 C597.381,0,567.086,45.555,526.265,80.945z" fill-opacity=".5"></path><path d="M0,0v85.982c20.003,17.3,40.005,29.506,80.011,29.506c51.791,0,74.688-48.569,151.751-48.569 c58.482,0,81.473,34.531,138.66,48.808c43.096-8.432,63.634-35.662,134.433-35.662c7.812,0,14.893,0.318,21.41,0.879 C567.086,45.555,597.381,0,665.691,0c61.856,0,85.369,27.782,110.246,51.947c18.295-10.536,40.891-18.276,73.378-18.276 c38.685,0,64.132,12.564,85.489,28.348c9.309-4.998,19.423-8.749,34.69-8.749c55.846,0,61.99,39.617,115.602,39.617 c58.08,0,57.521-46.595,115.015-46.595c39.804,0,59.986,22.479,79.888,39.69V0H0z"></path></g></svg></div><div class="container"><div class="header-with-text ">
-    <div class="row">
-        <div class="col-12">
-            <div class="text-block__title">
-                                    <h2 class="text-center"><span style="color: var(--color-id-167)"><span style="text-align: CENTER"><u style="text-decoration: underline"><strong style="font-weight: bold">REFUND POLICY</strong></u></span></span></h2>
-                            </div>
-        </div>
-    </div>
-    <div class="row">
-        <div class="col-12">
-            <div class="text-block__description">
-                                    <p class="text-center"><span style="font-size: 19px"><span style="text-align: CENTER">Under any circumstances you cannot demand refund into your</span></span><span style="font-size: 19px"><span style="text-align: CENTER"><strong style="font-weight: bold"> bank account</strong></span></span><span style="font-size: 19px"><span style="text-align: CENTER">, You will have to use the money to </span></span><span style="font-size: 19px"><span style="text-align: CENTER"><strong style="font-weight: bold">buy services</strong></span></span><span style="font-size: 19px"><span style="text-align: CENTER">, so add the fund only as much as you need.</span></span></p>
-<p class="text-center"><span style="font-size: 19px"><span style="text-align: CENTER">आपको जितने धनराशी की सर्विस खरीदनी है कृपया उतनी ही धनराशी </span></span><span style="font-size: 19px"><span style="text-align: CENTER"><strong style="font-weight: bold">Panel में ऐड करें</strong></span></span><span style="font-size: 19px"><span style="text-align: CENTER">, क्यूंकि किसी भी हालत में आपको आपका Wallet Ballance आपके </span></span><span style="font-size: 19px"><span style="text-align: CENTER"><strong style="font-weight: bold">बैंक अकाउंट</strong></span></span><span style="font-size: 19px"><span style="text-align: CENTER"> में रिफंड नही किया जायेगा, आपको अपने पैसे को सर्विसेज खरीदने में इस्तेमाल करना होगा!</span></span></p>
-                            </div>
-        </div>
-    </div>
-</div></div></div><div id="block_46"><div class="block-bg"></div><div class="container"><div class="add-funds__list ">
-    <div class="row mb-3">
-        <div class="col-lg-12">
-            <div class="table-bg component_table ">
-                <div class="table-wr table-responsive">
-                    <table class="table">
-                        <thead>
-                        <tr>
-                            <th>ID</th>
-                            <th>Date</th>
-                            <th>Method</th>
-                            <th>Amount</th>
-                            <th></th>
-                        </tr>
-                        </thead>
-                        <tbody>
-<?php if (empty($deposits)): ?>
-  <tr><td colspan="5" class="text-center">No transactions yet.</td></tr>
-<?php else: ?>
-  <?php foreach ($deposits as $tx): ?>
-    <tr>
-      <td><?php echo (int) $tx['id']; ?></td>
-      <td><?php echo e($tx['created_at']); ?></td>
-      <td><?php echo e($tx['method']); ?></td>
-      <td><?php echo e(format_currency_amount((float) $tx['amount'], $activeCurrency)); ?></td>
-      <td><?php echo e($tx['status']); ?></td>
-    </tr>
-  <?php endforeach; ?>
-<?php endif; ?>
-</tbody>
-                    </table>
-                </div>
-            </div>
-        </div>
-    </div>
-    <div class="row">
-        <div class="col-lg-5">
-            <nav class="component_pagination">
-                <div class="">
-                                    </div>
-            </nav>
-        </div>
-    </div>
+  </div>
 </div></div></div>
-    
+
 <?php
 $upiConfigJson = json_encode([
+    'csrf' => get_csrf_token(),
     'pa' => UPI_ID,
     'pn' => UPI_PAYEE_NAME,
     'tn' => UPI_NOTE,
     'min' => UPI_MIN_AMOUNT,
     'max' => UPI_MAX_AMOUNT,
+    'pendingOrderRef' => ($pendingOrder && $pendingOrder['status'] === 'pending') ? $pendingOrder['pending_ref'] : '',
 ], JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
+
 $extraFooterScripts = <<<UPI_SCRIPT
 <script>
 (function () {
   var cfg = {$upiConfigJson};
   var amtInput = document.getElementById('fgh-upi-amount');
-  var payBtn = document.getElementById('fgh-upi-pay-btn');
+  var dispAmt = document.getElementById('fgh-upi-display-amount');
+  var primaryBtn = document.getElementById('fgh-upi-pay-btn');
   var btnLabel = document.getElementById('fgh-upi-btn-label');
   var errEl = document.getElementById('fgh-upi-error');
   var copyBtn = document.getElementById('fgh-upi-copy-btn');
+  var statusBox = document.getElementById('fgh-upi-status-box');
   var fallbackMsg = document.getElementById('fgh-upi-fallback-msg');
+  var appBtns = document.querySelectorAll('[data-upi-app]');
+  var chips = document.querySelectorAll('.fgh-upi-chip');
+  var isIos = /iPhone|iPad|iPod/i.test(navigator.userAgent || '');
 
-  function updateUpiLink() {
+  function generateTxRef() {
+    var d = new Date();
+    var pad = function (n) { return (n < 10 ? '0' : '') + n; };
+    var stamp = d.getUTCFullYear() + pad(d.getUTCMonth() + 1) + pad(d.getUTCDate()) + pad(d.getUTCHours()) + pad(d.getUTCMinutes()) + pad(d.getUTCSeconds());
+    var rand = Math.floor(100000 + Math.random() * 900000).toString(36).toUpperCase() + Math.floor(1000 + Math.random() * 9000).toString(36).toUpperCase();
+    return ('FGH' + stamp + rand).slice(0, 26);
+  }
+
+  var currentTxRef = generateTxRef();
+
+  function buildUpiUri(appKey, amountVal, txRef) {
+    var formatted = amountVal.toFixed(2);
+    var query = 'pa=' + encodeURIComponent(cfg.pa) +
+                '&pn=' + encodeURIComponent(cfg.pn) +
+                '&tr=' + encodeURIComponent(txRef) +
+                '&tn=' + encodeURIComponent(cfg.tn) +
+                '&am=' + encodeURIComponent(formatted) +
+                '&cu=INR';
+    if (appKey === 'gpay') return (isIos ? 'gpay://upi/pay?' : 'tez://upi/pay?') + query;
+    if (appKey === 'phonepe') return 'phonepe://pay?' + query;
+    if (appKey === 'paytm') return 'paytmmp://pay?' + query;
+    return 'upi://pay?' + query;
+  }
+
+  function getValidatedAmount() {
     var raw = (amtInput.value || '').trim();
     var num = Number(raw);
     if (!raw || !Number.isFinite(num) || num < cfg.min || num > cfg.max) {
-      payBtn.classList.add('is-disabled');
-      payBtn.setAttribute('href', '#');
-      btnLabel.textContent = 'Enter a valid amount (₹' + cfg.min + ' - ₹' + cfg.max + ')';
-      errEl.textContent = 'Please enter an amount between ₹' + cfg.min + ' and ₹' + cfg.max + '.';
+      return null;
+    }
+    return Math.round(num * 100) / 100;
+  }
+
+  function syncUiState() {
+    var val = getValidatedAmount();
+    if (val === null) {
+      errEl.textContent = 'Please enter a valid amount between ₹' + cfg.min + ' and ₹' + cfg.max + '.';
       errEl.style.display = 'block';
+      dispAmt.textContent = '₹0.00';
+      btnLabel.textContent = 'Enter a valid amount (₹' + cfg.min + ' - ₹' + cfg.max + ')';
+      appBtns.forEach(function (b) {
+        b.setAttribute('href', '#');
+        b.setAttribute('aria-disabled', 'true');
+        b.classList.add('is-disabled');
+      });
       return;
     }
     errEl.style.display = 'none';
-    payBtn.classList.remove('is-disabled');
-    var formatted = num.toFixed(2);
-    var displayAmt = Number.isInteger(num) ? String(num) : formatted;
-    btnLabel.textContent = 'Pay ₹' + displayAmt + ' using UPI';
-    var uri = 'upi://pay?pa=' + encodeURIComponent(cfg.pa) +
-              '&pn=' + encodeURIComponent(cfg.pn) +
-              '&am=' + encodeURIComponent(formatted) +
-              '&cu=INR&tn=' + encodeURIComponent(cfg.tn);
-    payBtn.setAttribute('href', uri);
+    var formatted = val.toFixed(2);
+    var labelAmt = Number.isInteger(val) ? String(val) : formatted;
+    dispAmt.textContent = '₹' + formatted;
+    btnLabel.textContent = 'Pay by any UPI app (₹' + labelAmt + ')';
+    appBtns.forEach(function (b) {
+      var appKey = b.getAttribute('data-upi-app') || 'generic';
+      b.setAttribute('href', buildUpiUri(appKey, val, currentTxRef));
+      b.removeAttribute('aria-disabled');
+      b.classList.remove('is-disabled');
+    });
+    chips.forEach(function (c) {
+      c.classList.toggle('is-active', Number(c.getAttribute('data-amt')) === val);
+    });
+  }
+
+  function recordIntentBeacon(appKey, val, txRef) {
+    var params = new URLSearchParams();
+    params.set('_csrf', cfg.csrf);
+    params.set('action', 'initiate_upi');
+    params.set('amount_inr', val.toFixed(2));
+    params.set('upi_app', appKey);
+    params.set('tx_ref', txRef);
+    if (cfg.pendingOrderRef) {
+      params.set('pending_order_ref', cfg.pendingOrderRef);
+    }
+    if (navigator.sendBeacon) {
+      var blob = new Blob([params.toString()], { type: 'application/x-www-form-urlencoded;charset=UTF-8' });
+      navigator.sendBeacon('/addfunds', blob);
+    } else {
+      fetch('/addfunds', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8' },
+        body: params.toString(),
+        keepalive: true
+      }).catch(function () {});
+    }
   }
 
   if (amtInput) {
-    amtInput.addEventListener('input', updateUpiLink);
-    updateUpiLink();
+    amtInput.addEventListener('input', syncUiState);
+    syncUiState();
   }
 
-  if (payBtn) {
-    payBtn.addEventListener('click', function (ev) {
-      if (payBtn.classList.contains('is-disabled')) {
+  chips.forEach(function (chip) {
+    chip.addEventListener('click', function () {
+      amtInput.value = chip.getAttribute('data-amt');
+      syncUiState();
+    });
+  });
+
+  appBtns.forEach(function (btn) {
+    btn.addEventListener('click', function (ev) {
+      var val = getValidatedAmount();
+      if (val === null || btn.classList.contains('is-disabled')) {
         ev.preventDefault();
+        syncUiState();
         return;
       }
-      if (fallbackMsg) {
-        setTimeout(function () { fallbackMsg.style.display = 'block'; }, 900);
+      var appKey = btn.getAttribute('data-upi-app') || 'generic';
+      var usedRef = currentTxRef;
+      btn.setAttribute('href', buildUpiUri(appKey, val, usedRef));
+      recordIntentBeacon(appKey, val, usedRef);
+
+      if (statusBox) {
+        statusBox.className = 'alert alert-info mt-3 mb-0';
+        statusBox.innerHTML = '';
+        var stTitle = document.createElement('strong');
+        stTitle.textContent = 'Status: Opening UPI app... ';
+        statusBox.appendChild(stTitle);
+        statusBox.appendChild(document.createTextNode('Ref: ' + usedRef + '. Complete the payment in your UPI app.'));
+        var fb = document.createElement('div');
+        fb.id = 'fgh-upi-fallback-msg';
+        fb.style.marginTop = '6px';
+        fb.style.color = '#FFC928';
+        fb.style.display = 'none';
+        fb.textContent = 'Payment pending verification (Ref: ' + usedRef + '). Unable to open this payment app? Try Pay by any UPI app or scan the QR code.';
+        statusBox.appendChild(fb);
+        setTimeout(function () {
+          if (!document.hidden && fb) {
+            statusBox.className = 'alert alert-warning mt-3 mb-0';
+            stTitle.textContent = 'Status: Payment pending verification. ';
+            fb.style.display = 'block';
+          }
+        }, 1200);
       }
+
+      setTimeout(function () {
+        currentTxRef = generateTxRef();
+        syncUiState();
+      }, 50);
     });
-  }
+  });
 
   if (copyBtn) {
     copyBtn.addEventListener('click', function () {
       var upiId = cfg.pa;
-      if (navigator.clipboard && navigator.clipboard.writeText) {
-        navigator.clipboard.writeText(upiId).then(function () {
-          copyBtn.innerHTML = '<i class="fas fa-check"></i> Copied!';
-          setTimeout(function () { copyBtn.innerHTML = '<i class="far fa-copy"></i> Copy UPI ID'; }, 1800);
-        });
-      } else {
-        var ta = document.createElement('textarea');
-        ta.value = upiId;
-        document.body.appendChild(ta);
-        ta.select();
-        document.execCommand('copy');
-        document.body.removeChild(ta);
+      var markCopied = function () {
         copyBtn.innerHTML = '<i class="fas fa-check"></i> Copied!';
         setTimeout(function () { copyBtn.innerHTML = '<i class="far fa-copy"></i> Copy UPI ID'; }, 1800);
+      };
+      var fallbackCopy = function () {
+        var ta = document.createElement('textarea');
+        ta.value = upiId;
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.select();
+        try { document.execCommand('copy'); } catch (e) {}
+        document.body.removeChild(ta);
+        markCopied();
+      };
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(upiId).then(markCopied).catch(fallbackCopy);
+      } else {
+        fallbackCopy();
       }
     });
   }
 })();
 </script>
 UPI_SCRIPT;
+
 require __DIR__ . '/includes/auth_footer.php';

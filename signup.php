@@ -8,24 +8,29 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     $csrf = $_POST['_csrf'] ?? '';
     $login = trim($_POST['RegistrationForm']['login'] ?? '');
     $email = trim($_POST['RegistrationForm']['email'] ?? '');
-    $whatsapp = trim($_POST['RegistrationForm']['whatsapp'] ?? '');
+    $mobile = trim($_POST['RegistrationForm']['whatsapp'] ?? $_POST['RegistrationForm']['mobile'] ?? '');
+    $mobileDigits = preg_replace('/\D+/', '', $mobile);
     $password = $_POST['RegistrationForm']['password'] ?? '';
-    $passwordAgain = $_POST['RegistrationForm']['password_again'] ?? '';
+    $passwordAgain = $_POST['RegistrationForm']['password_again'] ?? null;
 
     if (!verify_csrf_token($csrf)) {
         $formNotice = 'Invalid security token. Please refresh the page and try again.';
     } elseif (!verify_recaptcha_if_configured($_POST['g-recaptcha-response'] ?? null)) {
         $formNotice = 'Please complete the reCAPTCHA verification.';
-    } elseif ($login === '' || $email === '' || $password === '') {
-        $formNotice = 'Please fill in all required registration fields.';
-    } elseif (!filter_var($email, FILTER_VALIDATE_EMAIL)) {
+    } elseif ($login === '' || $mobileDigits === '' || $password === '') {
+        $formNotice = 'Please fill in Username, Mobile Number, and Password.';
+    } elseif (strlen($mobileDigits) < 10 || strlen($mobileDigits) > 15) {
+        $formNotice = 'Please enter a valid 10 to 15 digit mobile number.';
+    } elseif ($email !== '' && !filter_var($email, FILTER_VALIDATE_EMAIL)) {
         $formNotice = 'Please enter a valid email address.';
     } elseif (strpos($login, ' ') !== false) {
         $formNotice = 'Username must not contain spaces.';
-    } elseif ($password !== $passwordAgain) {
+    } elseif (strlen($password) < 6) {
+        $formNotice = 'Password must be at least 6 characters.';
+    } elseif ($passwordAgain !== null && $password !== $passwordAgain) {
         $formNotice = 'Passwords do not match.';
     } else {
-        [$ok, $msg] = register_local_user($login, $email, $whatsapp, $password);
+        [$ok, $msg] = register_local_user($login, $email, $mobileDigits, $password);
         $formNoticeType = $ok ? 'success' : 'danger';
         $formNotice = $ok ? $msg . ' You can now sign in on the homepage.' : $msg;
     }
@@ -75,18 +80,10 @@ require __DIR__ . '/includes/header.php';
                 </div>
 
                 <div class="form-group mb-3">
-                    <label for="email" class="control-label">Email</label>
+                    <label for="whatsapp" class="control-label">Mobile Number</label>
                     <div class="fgh-auth-input-wrap">
-                        <i class="far fa-envelope fgh-auth-input-icon" aria-hidden="true"></i>
-                        <input type="email" class="form-control" id="email" value="" name="RegistrationForm[email]" placeholder="you@example.com" autocomplete="email" required>
-                    </div>
-                </div>
-
-                <div class="form-group mb-3">
-                    <label for="whatsapp" class="control-label">WhatsApp</label>
-                    <div class="fgh-auth-input-wrap">
-                        <i class="fab fa-whatsapp fgh-auth-input-icon" aria-hidden="true"></i>
-                        <input type="text" class="form-control" id="whatsapp" value="" name="RegistrationForm[whatsapp]" placeholder="WhatsApp number (optional)">
+                        <i class="fas fa-mobile-alt fgh-auth-input-icon" aria-hidden="true"></i>
+                        <input type="tel" class="form-control" id="whatsapp" value="" name="RegistrationForm[whatsapp]" placeholder="Enter 10-digit mobile number" inputmode="tel" autocomplete="tel" required>
                     </div>
                 </div>
 
@@ -94,19 +91,8 @@ require __DIR__ . '/includes/header.php';
                     <label for="password" class="control-label">Password</label>
                     <div class="fgh-auth-input-wrap">
                         <i class="far fa-lock fgh-auth-input-icon" aria-hidden="true"></i>
-                        <input type="password" class="form-control" id="password" value="" name="RegistrationForm[password]" placeholder="Password" autocomplete="new-password" required>
+                        <input type="password" class="form-control" id="password" value="" name="RegistrationForm[password]" placeholder="Create a password (min 6 chars)" autocomplete="new-password" minlength="6" required>
                         <button type="button" class="fgh-auth-eye-btn" aria-label="Toggle password visibility" onclick="var p=document.getElementById('password'); var i=this.querySelector('i'); if(p.type==='password'){p.type='text';i.className='far fa-eye-slash';}else{p.type='password';i.className='far fa-eye';}">
-                            <i class="far fa-eye" aria-hidden="true"></i>
-                        </button>
-                    </div>
-                </div>
-
-                <div class="form-group mb-3">
-                    <label for="password_again" class="control-label">Confirm Password</label>
-                    <div class="fgh-auth-input-wrap">
-                        <i class="far fa-lock fgh-auth-input-icon" aria-hidden="true"></i>
-                        <input type="password" class="form-control" id="password_again" value="" name="RegistrationForm[password_again]" placeholder="Confirm password" autocomplete="new-password" required>
-                        <button type="button" class="fgh-auth-eye-btn" aria-label="Toggle confirm password visibility" onclick="var p=document.getElementById('password_again'); var i=this.querySelector('i'); if(p.type==='password'){p.type='text';i.className='far fa-eye-slash';}else{p.type='password';i.className='far fa-eye';}">
                             <i class="far fa-eye" aria-hidden="true"></i>
                         </button>
                     </div>

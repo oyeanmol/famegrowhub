@@ -952,6 +952,11 @@ body.fgh-sidebar-collapsed .fgh-nav-link {
   background-color: var(--fgh-bg) !important;
 }
 
+.block-bg {
+  z-index: 0 !important;
+  pointer-events: none !important;
+}
+
 .block-divider-bottom {
   color: var(--fgh-bg) !important;
 }
@@ -1672,5 +1677,119 @@ body.fgh-picker-open {
   }
   .fgh-upi-card {
     padding: 18px 16px;
+  }
+}
+
+.fgh-upi-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 10px;
+}
+
+.fgh-upi-chip {
+  background: #17122D;
+  border: 1px solid var(--fgh-border);
+  color: #E2DCF5;
+  border-radius: 999px;
+  padding: 5px 12px;
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+
+.fgh-upi-chip:hover,
+.fgh-upi-chip.is-active {
+  background: #5420A0;
+  border-color: #7C3AED;
+  color: #FFFFFF;
+}
+
+.fgh-upi-apps-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+  margin-top: 10px;
+}
+
+.fgh-upi-app-btn {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  background: #17122D;
+  border: 1px solid var(--fgh-border-soft);
+  border-radius: 12px;
+  padding: 10px 12px;
+  color: #FFFFFF !important;
+  font-size: 13.5px;
+  font-weight: 600;
+  cursor: pointer;
+  text-align: left;
+  text-decoration: none !important;
+  transition: border-color 0.15s ease, transform 0.12s ease, background 0.15s ease;
+  width: 100%;
+}
+
+.fgh-upi-app-btn:hover:not(.is-disabled) {
+  border-color: #7C3AED;
+  background: #1E173B;
+  transform: translateY(-1px);
+}
+
+.fgh-upi-app-btn.is-disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+  pointer-events: none;
+}
+
+.fgh-upi-app-logo {
+  width: 28px;
+  height: 28px;
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 8px;
+  background: #FFFFFF;
+  padding: 3px;
+}
+
+.fgh-upi-app-logo svg {
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+
+.fgh-upi-merchant-box {
+  background: rgba(84, 32, 160, 0.14);
+  border: 1px solid var(--fgh-border);
+  border-radius: 10px;
+  padding: 12px 14px;
+  margin-bottom: 14px;
+  font-size: 13px;
+  color: #D9D2EE;
+}
+
+.fgh-pending-order-card {
+  position: relative;
+  z-index: 2;
+  background: linear-gradient(135deg, rgba(84, 32, 160, 0.28), rgba(23, 18, 45, 0.96));
+  border: 1px solid #7C3AED;
+  border-radius: 14px;
+  padding: 16px 18px;
+  margin-bottom: 18px;
+}
+
+#block_50 .container,
+#block_46 .container,
+.fgh-upi-card {
+  position: relative;
+  z-index: 2;
+}
+
+@media (max-width: 480px) {
+  .fgh-upi-apps-grid {
+    grid-template-columns: 1fr;
   }
 }

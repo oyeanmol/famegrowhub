@@ -132,7 +132,7 @@ switch ($action) {
         }
 
         $totalRuns = ($runs !== null && $runs > 1) ? $runs : 1;
-        $charge = round(((float) $service['rate'] / 1000.0) * $quantity * $totalRuns, 4);
+        $charge = calculate_service_charge($service, $quantity, $totalRuns);
 
         $pdo->exec('BEGIN IMMEDIATE');
         try {
