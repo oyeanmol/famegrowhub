@@ -135,6 +135,177 @@ $extraFooterScripts = <<<'SITEORDER_SCRIPTS'
       }
     }, 80);
   }
+
+  function dedupeSelectOptions(sel) {
+    if (!sel) return;
+    var seen = Object.create(null);
+    var opts = Array.prototype.slice.call(sel.options);
+    for (var i = 0; i < opts.length; i++) {
+      var val = String(opts[i].value);
+      if (seen[val]) {
+        sel.removeChild(opts[i]);
+      } else {
+        seen[val] = true;
+      }
+    }
+    var containers = sel.parentElement ? sel.parentElement.querySelectorAll('.select2-container') : [];
+    for (var j = 1; j < containers.length; j++) {
+      containers[j].parentNode.removeChild(containers[j]);
+    }
+  }
+
+  function isMobileViewport() {
+    return window.innerWidth <= 767;
+  }
+
+  function initMobilePicker() {
+    var catSel = document.getElementById('orderform-category');
+    var svcSel = document.getElementById('orderform-service');
+    dedupeSelectOptions(catSel);
+    dedupeSelectOptions(svcSel);
+
+    if (document.getElementById('fgh-mobile-picker')) return;
+
+    var modal = document.createElement('div');
+    modal.id = 'fgh-mobile-picker';
+    modal.className = 'fgh-mobile-picker';
+    modal.setAttribute('role', 'dialog');
+    modal.setAttribute('aria-modal', 'true');
+    modal.innerHTML =
+      '<div class="fgh-mp-header">' +
+        '<h5 class="fgh-mp-title" id="fgh-mp-title">Select</h5>' +
+        '<button type="button" class="fgh-mp-close" id="fgh-mp-close" aria-label="Close">&times;</button>' +
+      '</div>' +
+      '<div class="fgh-mp-search-wrap">' +
+        '<input type="search" id="fgh-mp-search" class="fgh-mp-search" placeholder="Search..." autocomplete="off">' +
+      '</div>' +
+      '<div class="fgh-mp-list" id="fgh-mp-list"></div>';
+    document.body.appendChild(modal);
+
+    var titleEl = document.getElementById('fgh-mp-title');
+    var closeBtn = document.getElementById('fgh-mp-close');
+    var searchEl = document.getElementById('fgh-mp-search');
+    var listEl = document.getElementById('fgh-mp-list');
+    var activeSelect = null;
+
+    function closePicker() {
+      modal.classList.remove('is-open');
+      document.body.classList.remove('fgh-picker-open');
+      activeSelect = null;
+    }
+
+    function renderItems(filterText) {
+      if (!activeSelect) return;
+      dedupeSelectOptions(activeSelect);
+      var q = (filterText || '').trim().toLowerCase();
+      var currentVal = String(activeSelect.value);
+      var frag = document.createDocumentFragment();
+      var count = 0;
+
+      for (var i = 0; i < activeSelect.options.length; i++) {
+        var opt = activeSelect.options[i];
+        var label = (opt.textContent || opt.innerText || '').replace(/\s+/g, ' ').trim();
+        var normLabel = label.normalize ? label.normalize('NFKD').toLowerCase() : label.toLowerCase();
+        var val = String(opt.value);
+        if (q !== '' && normLabel.indexOf(q) === -1 && val.toLowerCase().indexOf(q) === -1) {
+          continue;
+        }
+        count++;
+        var btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'fgh-mp-item' + (val === currentVal ? ' is-selected' : '');
+        btn.setAttribute('data-val', val);
+
+        var span = document.createElement('span');
+        span.textContent = label;
+        btn.appendChild(span);
+
+        if (val === currentVal) {
+          var chk = document.createElement('i');
+          chk.className = 'fas fa-check fgh-mp-check';
+          btn.appendChild(chk);
+        }
+        frag.appendChild(btn);
+      }
+
+      listEl.innerHTML = '';
+      if (count === 0) {
+        var empty = document.createElement('div');
+        empty.className = 'fgh-mp-empty';
+        empty.textContent = 'No matching options found.';
+        listEl.appendChild(empty);
+      } else {
+        listEl.appendChild(frag);
+      }
+    }
+
+    function openPicker(sel, title, placeholder) {
+      activeSelect = sel;
+      titleEl.textContent = title;
+      searchEl.value = '';
+      searchEl.placeholder = placeholder;
+      renderItems('');
+      document.body.classList.add('fgh-picker-open');
+      modal.classList.add('is-open');
+      listEl.scrollTop = 0;
+      setTimeout(function() {
+        var selectedBtn = listEl.querySelector('.fgh-mp-item.is-selected');
+        if (selectedBtn && selectedBtn.scrollIntoView) {
+          selectedBtn.scrollIntoView({ block: 'center' });
+        }
+      }, 40);
+    }
+
+    closeBtn.addEventListener('click', closePicker);
+    searchEl.addEventListener('input', function() {
+      renderItems(searchEl.value);
+    });
+    document.addEventListener('keydown', function(ev) {
+      if (ev.key === 'Escape' && modal.classList.contains('is-open')) {
+        closePicker();
+      }
+    });
+
+    listEl.addEventListener('click', function(ev) {
+      var item = ev.target.closest('.fgh-mp-item');
+      if (!item || !activeSelect) return;
+      var newVal = item.getAttribute('data-val');
+      activeSelect.value = newVal;
+      if (window.jQuery) {
+        window.jQuery(activeSelect).trigger('change');
+      } else {
+        activeSelect.dispatchEvent(new Event('change', { bubbles: true }));
+      }
+      closePicker();
+      setTimeout(function() {
+        dedupeSelectOptions(document.getElementById('orderform-service'));
+      }, 50);
+    });
+
+    function interceptMobileTap(ev) {
+      if (!isMobileViewport()) return;
+      var sel2 = ev.target.closest('.select2-container');
+      if (!sel2) return;
+      var targetSelect = sel2.previousElementSibling;
+      if (!targetSelect || (targetSelect.id !== 'orderform-category' && targetSelect.id !== 'orderform-service')) return;
+      ev.preventDefault();
+      ev.stopPropagation();
+      ev.stopImmediatePropagation();
+      if (targetSelect.id === 'orderform-category') {
+        openPicker(targetSelect, 'Select Category', 'Search categories...');
+      } else {
+        openPicker(targetSelect, 'Select Service', 'Search services by name or ID...');
+      }
+    }
+
+    document.addEventListener('click', interceptMobileTap, true);
+  }
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', initMobilePicker);
+  } else {
+    initMobilePicker();
+  }
 })();
 </script>
 SITEORDER_SCRIPTS;
@@ -312,7 +483,7 @@ require __DIR__ . '/includes/auth_header.php';
                   </div>
                                 <div class="form-group">
                   <label for="orderform-category" class="control-label">Category</label>
-                  <select class="form-control select2-hidden-accessible" id="orderform-category" name="OrderForm[category]" data-select="true" data-select-search="true" data-select-search-placeholder="Search" data-select-container="#select-category-container" tabindex="-1" aria-hidden="true">
+                  <select class="form-control" id="orderform-category" name="OrderForm[category]" data-select="true" data-select-search="true" data-select-search-placeholder="Search" data-select-container="#select-category-container">
                                           <option value="82982" data-icon="
                                                                                               &lt;img src='assets/images/q7nr0rlx8oylf2xq.png' alt='💎𝗬𝗢𝗨𝗧𝗨𝗕𝗘 𝗖𝗢𝗠𝗣𝗟𝗘𝗧𝗘 𝗠𝗢𝗡𝗘𝗧𝗜𝗭𝗔𝗧𝗜𝗢𝗡 𝗣𝗔𝗖𝗞 💼(𝟰𝗸 𝗛𝗼𝘂𝗿 + 𝟭𝗸 𝗦𝘂𝗯𝘀𝗰𝗿𝗶𝗯𝗲𝗿𝘀)' class='img-responsive btn-group-vertical'&gt;
                                                                                          " selected="">
@@ -676,19 +847,14 @@ require __DIR__ . '/includes/auth_header.php';
                                                                                          ">
                         💎𝗬𝗢𝗨𝗧𝗨𝗕𝗘 𝗦𝗨𝗕𝗦𝗖𝗥𝗜𝗕𝗘𝗥𝗦 ~ 😖𝙉𝙊𝙉-𝙂𝙐𝘼𝙍𝘼𝙉𝙏𝙀𝙀 𝗦𝗘𝗥𝗩𝗘𝗥𝗦
                       </option>
-                                      </select><span class="select2 select2-container select2-container--default" dir="undefined" style="width: 100%;"><span class="selection"><span class="select2-selection select2-selection--single form-control" role="combobox" aria-haspopup="true" aria-expanded="false" tabindex="0" aria-labelledby="select2-orderform-category-container"><span class="select2-selection__rendered" id="select2-orderform-category-container" title="
-                        💎𝗬𝗢𝗨𝗧𝗨𝗕𝗘 𝗖𝗢𝗠𝗣𝗟𝗘𝗧𝗘 𝗠𝗢𝗡𝗘𝗧𝗜𝗭𝗔𝗧𝗜𝗢𝗡 𝗣𝗔𝗖𝗞 💼(𝟰𝗸 𝗛𝗼𝘂𝗿 + 𝟭𝗸 𝗦𝘂𝗯𝘀𝗰𝗿𝗶𝗯𝗲𝗿𝘀)
-                      "><span><span class="btn-group-vertical align-middle select2-selection__icon">
-                                                                                              <img src="assets/images/q7nr0rlx8oylf2xq.png" alt="💎𝗬𝗢𝗨𝗧𝗨𝗕𝗘 𝗖𝗢𝗠𝗣𝗟𝗘𝗧𝗘 𝗠𝗢𝗡𝗘𝗧𝗜𝗭𝗔𝗧𝗜𝗢𝗡 𝗣𝗔𝗖𝗞 💼(𝟰𝗸 𝗛𝗼𝘂𝗿 + 𝟭𝗸 𝗦𝘂𝗯𝘀𝗰𝗿𝗶𝗯𝗲𝗿𝘀)" class="img-responsive btn-group-vertical">
-                                                                                         </span><span class="select2-selection__text">💎𝗬𝗢𝗨𝗧𝗨𝗕𝗘 𝗖𝗢𝗠𝗣𝗟𝗘𝗧𝗘 𝗠𝗢𝗡𝗘𝗧𝗜𝗭𝗔𝗧𝗜𝗢𝗡 𝗣𝗔𝗖𝗞 💼(𝟰𝗸 𝗛𝗼𝘂𝗿 + 𝟭𝗸 𝗦𝘂𝗯𝘀𝗰𝗿𝗶𝗯𝗲𝗿𝘀)
-                      </span></span></span><span class="select2-selection__arrow" role="presentation"><b role="presentation"></b></span></span></span><span class="dropdown-wrapper" aria-hidden="true"></span></span>
+                                      </select>
                   <div id="select-category-container" class="position-relative"></div>
                 </div>
                             <div class="form-group">
                 <label for="orderform-service" class="control-label">Service</label>
                 <div class="d-flex">
                   <div class="w-100 new_order-block__services-list">
-                    <select class="form-control select2-hidden-accessible" id="orderform-service" name="OrderForm[service]" data-select="true" data-select-search="true" data-select-search-placeholder="Search" data-select-container="#select-service-container" tabindex="-1" aria-hidden="true"><option data-type="10" value="3893" data-template="{{service_name}} - {{rate_formatted}}" data-id="3893" data-name="(ID: 3893) 🤑𝗬𝗢𝗨𝗧𝗨𝗕𝗘 𝗠𝗢𝗡𝗘𝗧𝗜𝗭𝗔𝗧𝗜𝗢𝗡 𝗣𝗔𝗖𝗞💼(𝟰𝗸 𝗛𝗼𝘂𝗿 + 𝟭𝗸 𝗦𝘂𝗯𝘀𝗰𝗿𝗶𝗯𝗲𝗿𝘀) 👇🔴𝙍𝙚𝙖𝙙 𝘿𝙚𝙨𝙘𝙧𝙞𝙥𝙩𝙞𝙤𝙣 𝙁𝙞𝙧𝙨𝙩👇🔴" data-rate_formatted="$64.24 per 1">(ID: 3893) 🤑𝗬𝗢𝗨𝗧𝗨𝗕𝗘 𝗠𝗢𝗡𝗘𝗧𝗜𝗭𝗔𝗧𝗜𝗢𝗡 𝗣𝗔𝗖𝗞💼(𝟰𝗸 𝗛𝗼𝘂𝗿 + 𝟭𝗸 𝗦𝘂𝗯𝘀𝗰𝗿𝗶𝗯𝗲𝗿𝘀) 👇🔴𝙍𝙚𝙖𝙙 𝘿𝙚𝙨𝙘𝙧𝙞𝙥𝙩𝙞𝙤𝙣 𝙁𝙞𝙧𝙨𝙩👇🔴 - $64.24 per 1</option><option data-type="10" value="3894" data-template="{{service_name}} - {{rate_formatted}}" data-id="3894" data-name="(ID: 3894) ⌚𝗬𝗢𝗨𝗧𝗨𝗕𝗘 𝗠𝗢𝗡𝗘𝗧𝗜𝗭𝗔𝗧𝗜𝗢𝗡 𝗣𝗔𝗖𝗞 (𝗢𝗻𝗹𝘆 𝟰𝟬𝟬𝟬 𝗛𝗼𝘂𝗿𝘀) ~ 🤑𝙒𝙤𝙧𝙠𝙨 𝙤𝙣 𝘼𝙉𝙔 𝘾𝙃𝘼𝙉𝙉𝙀𝙇 ~ 👇🔴𝙍𝙚𝙖𝙙 𝘿𝙚𝙨𝙘𝙧𝙞𝙥𝙩𝙞𝙤𝙣 𝙁𝙞𝙧𝙨𝙩👇🔴" data-rate_formatted="$43.00 per 1">(ID: 3894) ⌚𝗬𝗢𝗨𝗧𝗨𝗕𝗘 𝗠𝗢𝗡𝗘𝗧𝗜𝗭𝗔𝗧𝗜𝗢𝗡 𝗣𝗔𝗖𝗞 (𝗢𝗻𝗹𝘆 𝟰𝟬𝟬𝟬 𝗛𝗼𝘂𝗿𝘀) ~ 🤑𝙒𝙤𝙧𝙠𝙨 𝙤𝙣 𝘼𝙉𝙔 𝘾𝙃𝘼𝙉𝙉𝙀𝙇 ~ 👇🔴𝙍𝙚𝙖𝙙 𝘿𝙚𝙨𝙘𝙧𝙞𝙥𝙩𝙞𝙤𝙣 𝙁𝙞𝙧𝙨𝙩👇🔴 - $43.00 per 1</option></select><span class="select2 select2-container select2-container--default" dir="undefined" style="width: 100%;"><span class="selection"><span class="select2-selection select2-selection--single form-control" role="combobox" aria-haspopup="true" aria-expanded="false" tabindex="0" aria-labelledby="select2-orderform-service-container"><span class="select2-selection__rendered" id="select2-orderform-service-container" title="(ID: 3893) 🤑𝗬𝗢𝗨𝗧𝗨𝗕𝗘 𝗠𝗢𝗡𝗘𝗧𝗜𝗭𝗔𝗧𝗜𝗢𝗡 𝗣𝗔𝗖𝗞💼(𝟰𝗸 𝗛𝗼𝘂𝗿 + 𝟭𝗸 𝗦𝘂𝗯𝘀𝗰𝗿𝗶𝗯𝗲𝗿𝘀) 👇🔴𝙍𝙚𝙖𝙙 𝘿𝙚𝙨𝙘𝙧𝙞𝙥𝙩𝙞𝙤𝙣 𝙁𝙞𝙧𝙨𝙩👇🔴 - $64.24 per 1"><span><span class="select2-selection__text">(ID: 3893) 🤑𝗬𝗢𝗨𝗧𝗨𝗕𝗘 𝗠𝗢𝗡𝗘𝗧𝗜𝗭𝗔𝗧𝗜𝗢𝗡 𝗣𝗔𝗖𝗞💼(𝟰𝗸 𝗛𝗼𝘂𝗿 + 𝟭𝗸 𝗦𝘂𝗯𝘀𝗰𝗿𝗶𝗯𝗲𝗿𝘀) 👇🔴𝙍𝙚𝙖𝙙 𝘿𝙚𝙨𝙘𝙧𝙞𝙥𝙩𝙞𝙤𝙣 𝙁𝙞𝙧𝙨𝙩👇🔴</span> - $64.24 per 1</span></span><span class="select2-selection__arrow" role="presentation"><b role="presentation"></b></span></span></span><span class="dropdown-wrapper" aria-hidden="true"></span></span>
+                    <select class="form-control" id="orderform-service" name="OrderForm[service]" data-select="true" data-select-search="true" data-select-search-placeholder="Search" data-select-container="#select-service-container"><option data-type="10" value="3893" data-template="{{service_name}} - {{rate_formatted}}" data-id="3893" data-name="(ID: 3893) 🤑𝗬𝗢𝗨𝗧𝗨𝗕𝗘 𝗠𝗢𝗡𝗘𝗧𝗜𝗭𝗔𝗧𝗜𝗢𝗡 𝗣𝗔𝗖𝗞💼(𝟰𝗸 𝗛𝗼𝘂𝗿 + 𝟭𝗸 𝗦𝘂𝗯𝘀𝗰𝗿𝗶𝗯𝗲𝗿𝘀) 👇🔴𝙍𝙚𝙖𝙙 𝘿𝙚𝙨𝙘𝙧𝙞𝙥𝙩𝙞𝙤𝙣 𝙁𝙞𝙧𝙨𝙩👇🔴" data-rate_formatted="$64.24 per 1">(ID: 3893) 🤑𝗬𝗢𝗨𝗧𝗨𝗕𝗘 𝗠𝗢𝗡𝗘𝗧𝗜𝗭𝗔𝗧𝗜𝗢𝗡 𝗣𝗔𝗖𝗞💼(𝟰𝗸 𝗛𝗼𝘂𝗿 + 𝟭𝗸 𝗦𝘂𝗯𝘀𝗰𝗿𝗶𝗯𝗲𝗿𝘀) 👇🔴𝙍𝙚𝙖𝙙 𝘿𝙚𝙨𝙘𝙧𝙞𝙥𝙩𝙞𝙤𝙣 𝙁𝙞𝙧𝙨𝙩👇🔴 - $64.24 per 1</option><option data-type="10" value="3894" data-template="{{service_name}} - {{rate_formatted}}" data-id="3894" data-name="(ID: 3894) ⌚𝗬𝗢𝗨𝗧𝗨𝗕𝗘 𝗠𝗢𝗡𝗘𝗧𝗜𝗭𝗔𝗧𝗜𝗢𝗡 𝗣𝗔𝗖𝗞 (𝗢𝗻𝗹𝘆 𝟰𝟬𝟬𝟬 𝗛𝗼𝘂𝗿𝘀) ~ 🤑𝙒𝙤𝙧𝙠𝙨 𝙤𝙣 𝘼𝙉𝙔 𝘾𝙃𝘼𝙉𝙉𝙀𝙇 ~ 👇🔴𝙍𝙚𝙖𝙙 𝘿𝙚𝙨𝙘𝙧𝙞𝙥𝙩𝙞𝙤𝙣 𝙁𝙞𝙧𝙨𝙩👇🔴" data-rate_formatted="$43.00 per 1">(ID: 3894) ⌚𝗬𝗢𝗨𝗧𝗨𝗕𝗘 𝗠𝗢𝗡𝗘𝗧𝗜𝗭𝗔𝗧𝗜𝗢𝗡 𝗣𝗔𝗖𝗞 (𝗢𝗻𝗹𝘆 𝟰𝟬𝟬𝟬 𝗛𝗼𝘂𝗿𝘀) ~ 🤑𝙒𝙤𝙧𝙠𝙨 𝙤𝙣 𝘼𝙉𝙔 𝘾𝙃𝘼𝙉𝙉𝙀𝙇 ~ 👇🔴𝙍𝙚𝙖𝙙 𝘿𝙚𝙨𝙘𝙧𝙞𝙥𝙩𝙞𝙤𝙣 𝙁𝙞𝙧𝙨𝙩👇🔴 - $43.00 per 1</option></select>
                     <div id="select-service-container" class="position-relative"></div>
                   </div>
                 </div>

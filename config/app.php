@@ -26,3 +26,11 @@ define('BACKEND_AUTH_AVAILABLE', true);
 // Optional Google reCAPTCHA credentials via environment variables
 define('RECAPTCHA_SITE_KEY', getenv('RECAPTCHA_SITE_KEY') ?: '');
 define('RECAPTCHA_SECRET_KEY', getenv('RECAPTCHA_SECRET_KEY') ?: '');
+
+// Simple UPI Payment Configuration (no payment gateway)
+define('UPI_PAYEE_NAME', getenv('UPI_PAYEE_NAME') ?: 'Mirza Mirza');
+define('UPI_ID', getenv('UPI_ID') ?: 'mmirza2457@okaxis');
+define('UPI_NOTE', getenv('UPI_NOTE') ?: 'FameGrowHub');
+define('UPI_QR_IMAGE', 'assets/images/famegrowhub-upi-qr.jpg');
+define('UPI_MIN_AMOUNT', 1.00);
+define('UPI_MAX_AMOUNT', 100000.00);

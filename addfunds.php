@@ -6,6 +6,25 @@ $fundsNotice = '';
 $fundsNoticeType = 'danger';
 $pdo = get_db();
 
+/**
+ * Validate amount and build an RFC-compliant UPI deep link.
+ */
+function fgh_build_upi_uri(float $amount): ?string
+{
+    if (!is_finite($amount) || $amount < UPI_MIN_AMOUNT || $amount > UPI_MAX_AMOUNT) {
+        return null;
+    }
+    $formatted = number_format($amount, 2, '.', '');
+    return 'upi://pay?pa=' . rawurlencode(UPI_ID)
+        . '&pn=' . rawurlencode(UPI_PAYEE_NAME)
+        . '&am=' . rawurlencode($formatted)
+        . '&cu=INR'
+        . '&tn=' . rawurlencode(UPI_NOTE);
+}
+
+$defaultUpiAmount = 500.00;
+$defaultUpiUri = fgh_build_upi_uri($defaultUpiAmount) ?? '#';
+
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     $csrf = $_POST['_csrf'] ?? '';
     $method = trim((string) ($_POST['AddFoundsForm']['type'] ?? 'Local Manual Payment'));
@@ -87,7 +106,53 @@ require __DIR__ . '/includes/auth_header.php';
             </div>
         </div>
     </div>
-</div></div></div><div id="block_50"><div class="block-bg"></div><div class="container"><div class="add-funds__form">
+</div></div></div><div id="block_50"><div class="block-bg"></div><div class="container">
+<div class="fgh-upi-card" id="fgh-upi-section">
+  <div class="fgh-upi-grid">
+    <div>
+      <h4 style="margin:0 0 6px; font-weight:700; color:#FFFFFF;">
+        <i class="fas fa-bolt" style="color:#FFC928;"></i> Pay Directly via UPI
+      </h4>
+      <p style="font-size:13px; color:#B9B2CC; margin-bottom:14px;">
+        Payee: <strong style="color:#FFFFFF;"><?php echo e(UPI_PAYEE_NAME); ?></strong>
+      </p>
+
+      <div class="form-group mb-3">
+        <label for="fgh-upi-amount" class="control-label">Enter Amount (INR ₹)</label>
+        <input type="number" id="fgh-upi-amount" class="form-control" value="500" min="<?php echo (int) UPI_MIN_AMOUNT; ?>" max="<?php echo (int) UPI_MAX_AMOUNT; ?>" step="0.01" inputmode="decimal" placeholder="Enter amount in ₹">
+        <small id="fgh-upi-error" class="text-danger" style="display:none; margin-top:4px;"></small>
+      </div>
+
+      <label class="control-label" style="font-size:12.5px; color:#B9B2CC;">UPI ID</label>
+      <div class="fgh-upi-id-row">
+        <span class="fgh-upi-id-text" id="fgh-upi-id-val"><?php echo e(UPI_ID); ?></span>
+        <button type="button" id="fgh-upi-copy-btn" class="btn btn-sm btn-actions">
+          <i class="far fa-copy"></i> Copy UPI ID
+        </button>
+      </div>
+
+      <a id="fgh-upi-pay-btn" href="<?php echo e($defaultUpiUri); ?>" class="btn btn-big-primary fgh-upi-pay-btn">
+        <i class="fas fa-mobile-alt"></i> <span id="fgh-upi-btn-label">Pay ₹500 using UPI</span>
+      </a>
+
+      <div id="fgh-upi-app-hint" class="alert alert-info mt-3 mb-0" style="font-size:12.5px; padding:10px 12px;">
+        Complete your payment in your UPI application. Payment confirmation is not automatically available on this website.
+        <span id="fgh-upi-fallback-msg" style="display:none; margin-top:6px; color:#FFC928;">
+          If no UPI app opened automatically, copy the UPI ID above or scan the QR code using any UPI app.
+        </span>
+      </div>
+    </div>
+
+    <div class="fgh-upi-qr-box">
+      <img src="<?php echo e(UPI_QR_IMAGE); ?>" alt="FameGrowHub UPI QR Code (<?php echo e(UPI_ID); ?>)">
+      <div style="font-size:13px; font-weight:600; color:#FFFFFF; margin-bottom:4px;">Scan to pay with any UPI app</div>
+      <div style="font-size:12px; color:#B9B2CC;">
+        Static QR: please enter the exact amount manually in your UPI app after scanning.
+      </div>
+    </div>
+  </div>
+</div>
+<div class="add-funds__form">
     <div class="row">
         <div class="col-lg-12">
             <div class="component_card">
@@ -211,4 +276,85 @@ require __DIR__ . '/includes/auth_header.php';
 </div></div></div>
     
 <?php
+$upiConfigJson = json_encode([
+    'pa' => UPI_ID,
+    'pn' => UPI_PAYEE_NAME,
+    'tn' => UPI_NOTE,
+    'min' => UPI_MIN_AMOUNT,
+    'max' => UPI_MAX_AMOUNT,
+], JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
+$extraFooterScripts = <<<UPI_SCRIPT
+<script>
+(function () {
+  var cfg = {$upiConfigJson};
+  var amtInput = document.getElementById('fgh-upi-amount');
+  var payBtn = document.getElementById('fgh-upi-pay-btn');
+  var btnLabel = document.getElementById('fgh-upi-btn-label');
+  var errEl = document.getElementById('fgh-upi-error');
+  var copyBtn = document.getElementById('fgh-upi-copy-btn');
+  var fallbackMsg = document.getElementById('fgh-upi-fallback-msg');
+
+  function updateUpiLink() {
+    var raw = (amtInput.value || '').trim();
+    var num = Number(raw);
+    if (!raw || !Number.isFinite(num) || num < cfg.min || num > cfg.max) {
+      payBtn.classList.add('is-disabled');
+      payBtn.setAttribute('href', '#');
+      btnLabel.textContent = 'Enter a valid amount (₹' + cfg.min + ' - ₹' + cfg.max + ')';
+      errEl.textContent = 'Please enter an amount between ₹' + cfg.min + ' and ₹' + cfg.max + '.';
+      errEl.style.display = 'block';
+      return;
+    }
+    errEl.style.display = 'none';
+    payBtn.classList.remove('is-disabled');
+    var formatted = num.toFixed(2);
+    var displayAmt = Number.isInteger(num) ? String(num) : formatted;
+    btnLabel.textContent = 'Pay ₹' + displayAmt + ' using UPI';
+    var uri = 'upi://pay?pa=' + encodeURIComponent(cfg.pa) +
+              '&pn=' + encodeURIComponent(cfg.pn) +
+              '&am=' + encodeURIComponent(formatted) +
+              '&cu=INR&tn=' + encodeURIComponent(cfg.tn);
+    payBtn.setAttribute('href', uri);
+  }
+
+  if (amtInput) {
+    amtInput.addEventListener('input', updateUpiLink);
+    updateUpiLink();
+  }
+
+  if (payBtn) {
+    payBtn.addEventListener('click', function (ev) {
+      if (payBtn.classList.contains('is-disabled')) {
+        ev.preventDefault();
+        return;
+      }
+      if (fallbackMsg) {
+        setTimeout(function () { fallbackMsg.style.display = 'block'; }, 900);
+      }
+    });
+  }
+
+  if (copyBtn) {
+    copyBtn.addEventListener('click', function () {
+      var upiId = cfg.pa;
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(upiId).then(function () {
+          copyBtn.innerHTML = '<i class="fas fa-check"></i> Copied!';
+          setTimeout(function () { copyBtn.innerHTML = '<i class="far fa-copy"></i> Copy UPI ID'; }, 1800);
+        });
+      } else {
+        var ta = document.createElement('textarea');
+        ta.value = upiId;
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand('copy');
+        document.body.removeChild(ta);
+        copyBtn.innerHTML = '<i class="fas fa-check"></i> Copied!';
+        setTimeout(function () { copyBtn.innerHTML = '<i class="far fa-copy"></i> Copy UPI ID'; }, 1800);
+      }
+    });
+  }
+})();
+</script>
+UPI_SCRIPT;
 require __DIR__ . '/includes/auth_footer.php';

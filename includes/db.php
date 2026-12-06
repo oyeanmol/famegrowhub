@@ -80,10 +80,11 @@ function get_db(): PDO
         return $pdo;
     }
 
-    $dbDir = __DIR__ . '/../database';
-    if (!is_dir($dbDir)) {
-        mkdir($dbDir, 0755, true);
+    $rawDbDir = __DIR__ . '/../database';
+    if (!is_dir($rawDbDir)) {
+        mkdir($rawDbDir, 0755, true);
     }
+    $dbDir = realpath($rawDbDir) ?: $rawDbDir;
 
     $customPath = getenv('SQLITE_DB_PATH');
     $dbPath = ($customPath !== false && $customPath !== '') ? $customPath : ($dbDir . '/adytasia.sqlite');
@@ -91,16 +92,26 @@ function get_db(): PDO
     if (!is_dir($parentDir)) {
         mkdir($parentDir, 0755, true);
     }
+    $resolvedParent = realpath($parentDir);
+    if ($resolvedParent !== false) {
+        $dbPath = $resolvedParent . DIRECTORY_SEPARATOR . basename($dbPath);
+    }
 
     $isNew = !file_exists($dbPath) || filesize($dbPath) === 0;
 
-    $pdo = new PDO('sqlite:' . $dbPath, null, null, [
-        PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
-        PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
-        PDO::ATTR_EMULATE_PREPARES => false,
-    ]);
-    $pdo->exec('PRAGMA foreign_keys = ON;');
-    $pdo->exec('PRAGMA busy_timeout = 5000;');
+    try {
+        $pdo = new PDO('sqlite:' . $dbPath, null, null, [
+            PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
+            PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
+            PDO::ATTR_EMULATE_PREPARES => false,
+        ]);
+        $pdo->exec('PRAGMA foreign_keys = ON;');
+        $pdo->exec('PRAGMA busy_timeout = 10000;');
+        $pdo->exec('PRAGMA journal_mode = WAL;');
+    } catch (Throwable $e) {
+        error_log('FGH DB connection/init error: ' . $e->getMessage());
+        throw $e;
+    }
 
     if ($isNew) {
         $schemaPath = $dbDir . '/schema.sql';

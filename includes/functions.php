@@ -14,6 +14,7 @@ if (session_status() === PHP_SESSION_NONE) {
         || (!empty($_SERVER['HTTP_X_FORWARDED_PROTO']) && strtolower(trim(explode(',', (string) $_SERVER['HTTP_X_FORWARDED_PROTO'])[0])) === 'https');
     ini_set('session.use_strict_mode', '1');
     ini_set('session.cookie_httponly', '1');
+    ini_set('session.gc_maxlifetime', '7200');
     session_set_cookie_params([
         'lifetime' => 0,
         'path' => '/',
@@ -22,7 +23,9 @@ if (session_status() === PHP_SESSION_NONE) {
         'httponly' => true,
         'samesite' => 'Lax',
     ]);
-    session_start();
+    if (!session_start()) {
+        error_log('FGH session_start failed');
+    }
 }
 
 /**
@@ -99,27 +102,47 @@ function verify_recaptcha_if_configured(?string $responseToken): bool
  */
 function register_local_user(string $username, string $email, string $whatsapp, string $password): array
 {
-    $pdo = get_db();
-    $stmt = $pdo->prepare('SELECT id FROM users WHERE username = :u OR email = :e LIMIT 1');
-    $stmt->execute([':u' => $username, ':e' => $email]);
-    if ($stmt->fetch()) {
-        return [false, 'An account with this username or email already exists.'];
+    $username = trim($username);
+    $email = strtolower(trim($email));
+    $whatsapp = trim($whatsapp);
+
+    try {
+        $pdo = get_db();
+        $pdo->exec('BEGIN IMMEDIATE');
+        $stmt = $pdo->prepare('SELECT id FROM users WHERE username = :u OR email = :e LIMIT 1');
+        $stmt->execute([':u' => $username, ':e' => $email]);
+        if ($stmt->fetch()) {
+            $pdo->exec('ROLLBACK');
+            return [false, 'An account with this username or email already exists.'];
+        }
+
+        $apiKey = bin2hex(random_bytes(32));
+        $ins = $pdo->prepare(
+            'INSERT INTO users (username, email, whatsapp, password_hash, balance, api_key)
+             VALUES (:u, :e, :w, :p, 0.00, :k)'
+        );
+        $ins->execute([
+            ':u' => $username,
+            ':e' => $email,
+            ':w' => $whatsapp,
+            ':p' => password_hash($password, PASSWORD_DEFAULT),
+            ':k' => $apiKey,
+        ]);
+        $pdo->exec('COMMIT');
+        return [true, 'Account created successfully.'];
+    } catch (Throwable $e) {
+        try {
+            if (isset($pdo)) {
+                $pdo->exec('ROLLBACK');
+            }
+        } catch (Throwable $_) {
+        }
+        error_log('FGH signup error: ' . $e->getMessage());
+        if (str_contains($e->getMessage(), 'UNIQUE')) {
+            return [false, 'An account with this username or email already exists.'];
+        }
+        return [false, 'Unable to create account right now. Please try again.'];
     }
-
-    $apiKey = bin2hex(random_bytes(32));
-    $ins = $pdo->prepare(
-        'INSERT INTO users (username, email, whatsapp, password_hash, balance, api_key)
-         VALUES (:u, :e, :w, :p, 0.00, :k)'
-    );
-    $ins->execute([
-        ':u' => $username,
-        ':e' => $email,
-        ':w' => $whatsapp,
-        ':p' => password_hash($password, PASSWORD_DEFAULT),
-        ':k' => $apiKey,
-    ]);
-
-    return [true, 'Account created successfully.'];
 }
 
 /**
@@ -193,15 +216,21 @@ function fgh_rate_limit_clear(string $bucket): void
  */
 function authenticate_local_user(string $username, string $password): array
 {
-    $bucket = 'login:' . fgh_client_ip() . ':' . strtolower(trim($username));
+    $username = trim($username);
+    $bucket = 'login:' . fgh_client_ip() . ':' . strtolower($username);
     if (!fgh_rate_limit_check($bucket, 10)) {
         return [false, 'Too many failed login attempts. Please wait 15 minutes and try again.'];
     }
 
-    $pdo = get_db();
-    $stmt = $pdo->prepare('SELECT * FROM users WHERE username = :u OR email = :u LIMIT 1');
-    $stmt->execute([':u' => $username]);
-    $user = $stmt->fetch();
+    try {
+        $pdo = get_db();
+        $stmt = $pdo->prepare('SELECT * FROM users WHERE username = :u OR email = :u LIMIT 1');
+        $stmt->execute([':u' => $username]);
+        $user = $stmt->fetch();
+    } catch (Throwable $e) {
+        error_log('FGH login query error: ' . $e->getMessage());
+        return [false, 'Unable to sign in right now. Please try again.'];
+    }
 
     if (!$user || !password_verify($password, $user['password_hash'])) {
         fgh_rate_limit_hit($bucket, 900);

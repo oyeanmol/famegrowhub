@@ -1461,3 +1461,216 @@ input:-webkit-autofill:active,
     display: none;
   }
 }
+
+/* ---------- Full-Screen Mobile Category & Service Picker ---------- */
+body.fgh-picker-open {
+  overflow: hidden !important;
+  touch-action: none;
+}
+
+.fgh-mobile-picker {
+  position: fixed;
+  inset: 0;
+  width: 100%;
+  height: 100vh;
+  height: 100dvh;
+  z-index: 10000050;
+  background: #070611;
+  display: flex;
+  flex-direction: column;
+  opacity: 0;
+  pointer-events: none;
+  transform: translateY(14px);
+  transition: opacity 0.18s ease, transform 0.18s ease;
+}
+
+.fgh-mobile-picker.is-open {
+  opacity: 1;
+  pointer-events: auto;
+  transform: translateY(0);
+}
+
+.fgh-mp-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 14px 16px;
+  background: #0B0719;
+  border-bottom: 1px solid var(--fgh-border);
+  flex-shrink: 0;
+}
+
+.fgh-mp-title {
+  margin: 0;
+  font-size: 16.5px;
+  font-weight: 700;
+  color: #FFFFFF;
+}
+
+.fgh-mp-close {
+  width: 40px;
+  height: 40px;
+  border-radius: 10px;
+  background: #17122D;
+  border: 1px solid var(--fgh-border);
+  color: #FFFFFF;
+  font-size: 20px;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+
+.fgh-mp-search-wrap {
+  padding: 12px 16px;
+  background: #0B0719;
+  border-bottom: 1px solid var(--fgh-border-soft);
+  flex-shrink: 0;
+}
+
+.fgh-mp-search {
+  width: 100%;
+  height: 44px;
+  padding: 0 14px;
+  border-radius: 10px;
+  background: #17122D;
+  border: 1px solid var(--fgh-border);
+  color: #FFFFFF;
+  font-size: 14px;
+  outline: none;
+}
+
+.fgh-mp-search::placeholder {
+  color: #9C94BC;
+}
+
+.fgh-mp-search:focus {
+  border-color: var(--fgh-violet);
+  box-shadow: 0 0 0 3px rgba(133, 0, 255, 0.28);
+}
+
+.fgh-mp-list {
+  flex: 1;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  padding: 8px 12px 24px;
+}
+
+.fgh-mp-item {
+  width: 100%;
+  text-align: left;
+  background: #111027;
+  border: 1px solid rgba(84, 32, 160, 0.4);
+  border-radius: 12px;
+  padding: 13px 14px;
+  margin-bottom: 8px;
+  color: #E8E2FA;
+  font-size: 13.5px;
+  line-height: 1.4;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  cursor: pointer;
+}
+
+.fgh-mp-item.is-selected {
+  background: linear-gradient(90deg, rgba(133, 0, 255, 0.26), rgba(176, 0, 255, 0.18));
+  border-color: var(--fgh-gold);
+  color: #FFFFFF;
+  font-weight: 600;
+}
+
+.fgh-mp-check {
+  color: var(--fgh-gold);
+  font-size: 15px;
+  flex-shrink: 0;
+}
+
+.fgh-mp-empty {
+  text-align: center;
+  color: #B9B2CC;
+  padding: 28px 14px;
+  font-size: 14px;
+}
+
+/* ---------- Simple UPI Payment Card (Add Funds) ---------- */
+.fgh-upi-card {
+  background: var(--fgh-card);
+  border: 1px solid var(--fgh-border);
+  border-radius: 16px;
+  padding: 22px 24px;
+  margin-bottom: 22px;
+  box-shadow: 0 10px 28px rgba(7, 6, 17, 0.55);
+}
+
+.fgh-upi-grid {
+  display: grid;
+  grid-template-columns: 1.2fr 0.8fr;
+  gap: 24px;
+  align-items: center;
+}
+
+.fgh-upi-id-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  background: #17122D;
+  border: 1px solid var(--fgh-border);
+  border-radius: 10px;
+  padding: 10px 14px;
+  margin-bottom: 14px;
+}
+
+.fgh-upi-id-text {
+  font-family: monospace;
+  font-size: 14px;
+  color: var(--fgh-gold);
+  word-break: break-all;
+}
+
+.fgh-upi-pay-btn {
+  width: 100%;
+  min-height: 48px;
+  border-radius: 12px !important;
+  font-size: 15px !important;
+  font-weight: 700 !important;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  text-decoration: none !important;
+}
+
+.fgh-upi-pay-btn.is-disabled {
+  opacity: 0.5;
+  pointer-events: none;
+}
+
+.fgh-upi-qr-box {
+  background: #17122D;
+  border: 1px solid var(--fgh-border-soft);
+  border-radius: 14px;
+  padding: 16px;
+  text-align: center;
+}
+
+.fgh-upi-qr-box img {
+  display: block;
+  margin: 0 auto 10px;
+  width: 100%;
+  max-width: 240px;
+  height: auto;
+  border-radius: 10px;
+}
+
+@media (max-width: 767px) {
+  .fgh-upi-grid {
+    grid-template-columns: 1fr;
+  }
+  .fgh-upi-card {
+    padding: 18px 16px;
+  }
+}
