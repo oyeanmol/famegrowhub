@@ -1,5 +1,6 @@
 <?php
 require_once __DIR__ . '/includes/functions.php';
+require_once __DIR__ . '/includes/smm_provider.php';
 
 $authUser = require_local_auth();
 $activeCurrency = get_selected_currency();
@@ -124,6 +125,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['OrderForm'])) {
                             ':st' => 'Completed',
                         ]);
                         $pdo->exec('COMMIT');
+                        if (!empty($svc['provider_service_id']) && defined('SMM_PROVIDER_API_KEY') && SMM_PROVIDER_API_KEY !== '') {
+                            fgh_forward_order_to_provider($pdo, $newOrderId);
+                        }
                         $authUser = get_user_record((int) $authUser['id']);
                         $orderNoticeType = 'success';
                         $orderNotice = 'Order #' . $newOrderId . ' placed! Charge: ' . format_currency_amount($charge, $activeCurrency) . '.';
@@ -158,7 +162,9 @@ $fghOrderCurrencyJson = json_encode([
     'symbol' => $curCfg['symbol'],
     'rate' => (float) $curCfg['rate'],
 ], JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
-$extraFooterScripts .= "\n<script type=\"text/javascript\">\n(function() {\n  var fghCur = " . $fghOrderCurrencyJson . ";\n" . <<<'SITEORDER_SCRIPTS2'
+$fghDbRates = get_db()->query('SELECT id, rate FROM services')->fetchAll(PDO::FETCH_KEY_PAIR);
+$fghDbRatesJson = json_encode($fghDbRates ?: [], JSON_UNESCAPED_SLASHES);
+$extraFooterScripts .= "\n<script type=\"text/javascript\">\n(function() {\n  var fghCur = " . $fghOrderCurrencyJson . ";\n  var fghDbRates = " . $fghDbRatesJson . ";\n" . <<<'SITEORDER_SCRIPTS2'
   window.fghActiveCurrency = fghCur;
   if (window.modules && window.modules.siteOrder) {
     var so = window.modules.siteOrder;
@@ -167,9 +173,12 @@ $extraFooterScripts .= "\n<script type=\"text/javascript\">\n(function() {\n  va
       original_template: '${{value}}',
       converted: fghCur.code !== 'USD'
     };
-    if (so.services && fghCur.code !== 'USD') {
+    if (so.services) {
       Object.keys(so.services).forEach(function(id) {
         var s = so.services[id];
+        if (fghDbRates && fghDbRates[id] !== undefined) {
+          s.orig_price = Number(fghDbRates[id]);
+        }
         var base = parseFloat(s.orig_price);
         if (!Number.isFinite(base)) return;
         var conv = base * fghCur.rate;
@@ -185,7 +194,7 @@ $extraFooterScripts .= "\n<script type=\"text/javascript\">\n(function() {\n  va
       });
     }
   }
-  if (fghCur.code !== 'USD' && window.modules && window.modules.siteOrder && window.modules.siteOrder.services) {
+  if (window.modules && window.modules.siteOrder && window.modules.siteOrder.services) {
     var svcSel = document.getElementById('orderform-service');
     if (svcSel) {
       for (var i = 0; i < svcSel.options.length; i++) {

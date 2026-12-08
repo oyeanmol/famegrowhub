@@ -34,3 +34,9 @@ define('UPI_NOTE', getenv('UPI_NOTE') ?: 'FameGrowHub');
 define('UPI_QR_IMAGE', 'assets/images/famegrowhub-upi-qr.jpg');
 define('UPI_MIN_AMOUNT', 1.00);
 define('UPI_MAX_AMOUNT', 100000.00);
+
+// Adytasia SMM Provider API Configuration (credentials via environment variables only)
+define('SMM_PROVIDER_NAME', 'Adytasia');
+define('SMM_PROVIDER_API_URL', getenv('SMM_PROVIDER_API_URL') ?: 'https://adytasia.net/api/v2');
+define('SMM_PROVIDER_API_KEY', getenv('SMM_PROVIDER_API_KEY') ?: '');
+define('SMM_GROSS_MARGIN_DIVISOR', 0.60); // 40% gross profit margin: selling = cost / 0.60

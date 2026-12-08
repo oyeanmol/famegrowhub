@@ -72,10 +72,10 @@ require __DIR__ . '/includes/header.php';
 
 			<form method="post" action="/" class="component_form_group">
 				<div class="form-group mb-3">
-					<label for="fgh-login-username" class="sr-only">Username</label>
+					<label for="fgh-login-username" class="sr-only">Mobile Number or Username</label>
 					<div class="fgh-auth-input-wrap">
 						<i class="far fa-user fgh-auth-input-icon" aria-hidden="true"></i>
-						<input id="fgh-login-username" class="form-control" type="text" name="LoginForm[username]" placeholder="Username" autocomplete="username" required>
+						<input id="fgh-login-username" class="form-control" type="text" name="LoginForm[username]" placeholder="Mobile Number or Username" autocomplete="username" required>
 					</div>
 				</div>
 

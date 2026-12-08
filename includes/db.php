@@ -230,6 +230,25 @@ function ensure_fgh_payment_and_user_schema(PDO $pdo): void
         }
         $pdo->exec('PRAGMA foreign_keys = ON');
     }
+
+    $svcCols = array_column($pdo->query('PRAGMA table_info(services)')->fetchAll(), 'name');
+    if (!in_array('provider_service_id', $svcCols, true)) {
+        $pdo->exec('ALTER TABLE services ADD COLUMN provider_service_id INTEGER DEFAULT NULL');
+    }
+    if (!in_array('provider_rate', $svcCols, true)) {
+        $pdo->exec('ALTER TABLE services ADD COLUMN provider_rate REAL DEFAULT NULL');
+    }
+    if (!in_array('margin_applied', $svcCols, true)) {
+        $pdo->exec('ALTER TABLE services ADD COLUMN margin_applied INTEGER NOT NULL DEFAULT 0');
+    }
+
+    $ordCols = array_column($pdo->query('PRAGMA table_info(orders)')->fetchAll(), 'name');
+    if (!in_array('provider_order_id', $ordCols, true)) {
+        $pdo->exec('ALTER TABLE orders ADD COLUMN provider_order_id TEXT DEFAULT NULL');
+    }
+    if (!in_array('provider_sync_status', $ordCols, true)) {
+        $pdo->exec('ALTER TABLE orders ADD COLUMN provider_sync_status TEXT DEFAULT NULL');
+    }
 }
 
 /**

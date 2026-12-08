@@ -109,6 +109,10 @@ function register_local_user(string $username, string $email, string $whatsapp, 
     $mobileNorm = preg_replace('/\D+/', '', $mobileRaw);
     $storeMobile = $mobileNorm !== '' ? $mobileNorm : $mobileRaw;
 
+    if ($username === '' && $storeMobile !== '') {
+        $username = 'u' . $storeMobile;
+    }
+
     try {
         $pdo = get_db();
         $pdo->exec('BEGIN IMMEDIATE');
@@ -121,7 +125,7 @@ function register_local_user(string $username, string $email, string $whatsapp, 
         }
         if ($stmt->fetch()) {
             $pdo->exec('ROLLBACK');
-            return [false, 'An account with this username, mobile number, or email already exists.'];
+            return [false, 'An account with this mobile number or username already exists.'];
         }
 
         $apiKey = bin2hex(random_bytes(32));
@@ -225,6 +229,7 @@ function fgh_rate_limit_clear(string $bucket): void
 function authenticate_local_user(string $username, string $password): array
 {
     $username = trim($username);
+    $mobileDigits = preg_replace('/\D+/', '', $username);
     $bucket = 'login:' . fgh_client_ip() . ':' . strtolower($username);
     if (!fgh_rate_limit_check($bucket, 10)) {
         return [false, 'Too many failed login attempts. Please wait 15 minutes and try again.'];
@@ -232,8 +237,14 @@ function authenticate_local_user(string $username, string $password): array
 
     try {
         $pdo = get_db();
-        $stmt = $pdo->prepare('SELECT * FROM users WHERE username = :u OR (email IS NOT NULL AND email = :u) LIMIT 1');
-        $stmt->execute([':u' => $username]);
+        $stmt = $pdo->prepare(
+            'SELECT * FROM users
+             WHERE username = :u
+                OR (email IS NOT NULL AND email = :u)
+                OR (whatsapp != \'\' AND (whatsapp = :u OR (:md != \'\' AND whatsapp = :md)))
+             LIMIT 1'
+        );
+        $stmt->execute([':u' => $username, ':md' => $mobileDigits]);
         $user = $stmt->fetch();
     } catch (Throwable $e) {
         error_log('FGH login query error: ' . $e->getMessage());

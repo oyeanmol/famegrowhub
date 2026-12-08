@@ -17,13 +17,13 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         $formNotice = 'Invalid security token. Please refresh the page and try again.';
     } elseif (!verify_recaptcha_if_configured($_POST['g-recaptcha-response'] ?? null)) {
         $formNotice = 'Please complete the reCAPTCHA verification.';
-    } elseif ($login === '' || $mobileDigits === '' || $password === '') {
-        $formNotice = 'Please fill in Username, Mobile Number, and Password.';
+    } elseif ($mobileDigits === '' || $password === '') {
+        $formNotice = 'Please fill in Mobile Number and Password.';
     } elseif (strlen($mobileDigits) < 10 || strlen($mobileDigits) > 15) {
         $formNotice = 'Please enter a valid 10 to 15 digit mobile number.';
     } elseif ($email !== '' && !filter_var($email, FILTER_VALIDATE_EMAIL)) {
         $formNotice = 'Please enter a valid email address.';
-    } elseif (strpos($login, ' ') !== false) {
+    } elseif ($login !== '' && strpos($login, ' ') !== false) {
         $formNotice = 'Username must not contain spaces.';
     } elseif (strlen($password) < 6) {
         $formNotice = 'Password must be at least 6 characters.';
@@ -61,7 +61,7 @@ require __DIR__ . '/includes/header.php';
 
             <div class="fgh-auth-heading">
                 <h1>Create <span>Account</span></h1>
-                <p>Do not use spaces in your username</p>
+                <p>Sign up with your mobile number and password</p>
             </div>
 
             <?php if (!empty($formNotice)): ?>
@@ -71,14 +71,6 @@ require __DIR__ . '/includes/header.php';
             <?php endif; ?>
 
             <form action="" method="post">
-                <div class="form-group mb-3">
-                    <label for="login" class="control-label">Username</label>
-                    <div class="fgh-auth-input-wrap">
-                        <i class="far fa-user fgh-auth-input-icon" aria-hidden="true"></i>
-                        <input type="text" class="form-control" id="login" value="" name="RegistrationForm[login]" placeholder="Username (no spaces)" autocomplete="username" required>
-                    </div>
-                </div>
-
                 <div class="form-group mb-3">
                     <label for="whatsapp" class="control-label">Mobile Number</label>
                     <div class="fgh-auth-input-wrap">
